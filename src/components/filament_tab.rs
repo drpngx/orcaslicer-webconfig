@@ -159,6 +159,7 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
         choices.push(base);
       }
     }
+    choices.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
     choices
   });
 
@@ -1190,7 +1191,6 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
                   let cur_brand_norm = FilamentSpool::normalized_brand(&spool.brand).to_string();
                   let mat_options: Vec<String> = {
                     let mut opts = Vec::new();
-                    // First add the brand's own catalog material codes in priority order
                     for f in &catalog.filaments {
                       if f.brand.eq_ignore_ascii_case(&cur_brand_norm) {
                         let base = f.base_material_code().to_string();
@@ -1199,15 +1199,16 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
                         }
                       }
                     }
-                    // Then include all global material choices so switching brands never drops a material from the dropdown
+                    // Include all global material choices so switching brands never drops a material from the dropdown
                     for m in material_choices.iter() {
                       if !opts.iter().any(|c: &String| c.eq_ignore_ascii_case(m)) {
                         opts.push(m.clone());
                       }
                     }
                     if !opts.iter().any(|c: &String| c.eq_ignore_ascii_case(&spool.material_type)) {
-                      opts.insert(0, spool.material_type.clone());
+                      opts.push(spool.material_type.clone());
                     }
+                    opts.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
                     opts
                   };
                   let sp_fin = spool.clone();
