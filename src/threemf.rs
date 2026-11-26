@@ -312,6 +312,7 @@ pub const OPTIONAL_FILAMENT_SETTING_KEYS: &[&str] = &[
   "filament_retract_lift_enforce",
   "filament_retract_when_changing_layer",
   "filament_retraction_minimum_travel",
+  "full_fan_speed_layer",
   "nozzle_temperature_range_high_HS",
   "nozzle_temperature_range_low_HS",
   "overhang_fan_speed",
@@ -474,6 +475,7 @@ pub fn is_filament_scoped_key(key: &str) -> bool {
         | "overhang_fan_threshold"
         | "enable_overhang_bridge_fan"
         | "close_fan_the_first_x_layers"
+        | "full_fan_speed_layer"
         | "slow_down_layer_time"
         | "slow_down_min_speed"
         | "slow_down_for_layer_cooling"
@@ -1219,6 +1221,7 @@ fn resolve_spool_orca_filament_map_and_provenance(
     ("overhang_fan_threshold", "25%"),
     ("enable_overhang_bridge_fan", "1"),
     ("close_fan_the_first_x_layers", default_close_fan_layers),
+    ("full_fan_speed_layer", "0"),
     ("dont_slow_down_outer_wall", "0"),
     ("slow_down_for_layer_cooling", "1"),
     ("slow_down_layer_time", "8"),

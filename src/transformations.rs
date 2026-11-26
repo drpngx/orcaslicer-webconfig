@@ -1768,6 +1768,7 @@ end
         | "during_print_exhaust_fan_speed"
         | "complete_print_exhaust_fan_speed"
         | "close_fan_the_first_x_layers"
+        | "full_fan_speed_layer"
         | "slow_down_layer_time"
         | "fan_cooling_layer_time"
         | "wall_loops"

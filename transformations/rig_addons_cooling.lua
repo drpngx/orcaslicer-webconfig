@@ -4,7 +4,8 @@
 --   - "hollow_front_back_covers": Hollow Front/Back Covers -> increases ambient airflow,
 --     lowers min fan speed -15%, extends layer cooling time, and lowers exhaust fan to 40%.
 --   - "microswiss_duct": MicroSwiss High-Velocity Dual-Fang Duct -> concentrates static pressure,
---     scales max fan speed by 0.85x to prevent over-cooling warping while keeping 100% overhang bridge cooling.
+--     scales max & overhang fan speeds by 0.85x and adds a 2-layer gradual fan ramp (`full_fan_speed_layer`)
+--     to prevent thermal-shock detachment on small parts while maintaining strong overhang/bridge cooling.
 --   - "flowtech_hotend": MicroSwiss FlowTech Hotend -> sets melt_zone_multiplier = 1.15x,
 --     compresses retraction through a viscoelastic PWL curve (rigid ~0.88-0.95x, TPU travel
 --     preserved) scaled by nozzle orifice, and re-shapes retraction speed through a PWL
@@ -53,10 +54,17 @@ function apply(config, ctx)
       end
     end
     if not ctx.filament_is_warp_prone then
-      config["overhang_fan_speed"] = { "100" }
+      local cur_ovh = scalar_num(config["overhang_fan_speed"], 100)
+      local new_ovh = math.max(new_max, cur_ovh * 0.85)
+      config["overhang_fan_speed"] = { fmt_num(new_ovh, "%.0f") }
     end
     config["enable_overhang_bridge_fan"] = { "1" }
-    print("[AddOn:MicroSwissDuct] Scaled fan_max_speed to " .. string.format("%.0f", new_max) .. "% (high static pressure duct)")
+    local close_layers = scalar_num(config["close_fan_the_first_x_layers"], 1)
+    local cur_full = scalar_num(config["full_fan_speed_layer"], 0)
+    local target_full = math.max(cur_full, close_layers + 2)
+    config["full_fan_speed_layer"] = { fmt_num(target_full, "%.0f") }
+    local ovh_log = scalar_num(config["overhang_fan_speed"], 0)
+    print("[AddOn:MicroSwissDuct] Scaled fan_max_speed to " .. string.format("%.0f", new_max) .. "%, overhang_fan_speed to " .. string.format("%.0f", ovh_log) .. "%, full_fan_speed_layer -> " .. string.format("%.0f", target_full) .. " (high static pressure duct)")
   end
 
   if has_addon(addons, "flowtech_hotend") then
