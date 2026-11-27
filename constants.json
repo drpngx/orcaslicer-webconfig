@@ -642,7 +642,7 @@
     },
     {
       "code": "Foaming",
-      "label": "Foaming (LW / Varioshore)",
+      "label": "Foaming (Air / LW / VarioShore)",
       "title_suffix": "Foaming",
       "requires_hardened": false,
       "nozzle_temp_offset_c": 0,

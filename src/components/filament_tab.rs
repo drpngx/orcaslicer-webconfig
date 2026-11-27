@@ -1367,8 +1367,37 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
                           let cb_sh = on_update_spool.clone();
                           let noz_sh = active_noz.clone();
                           let cur_sh = spool.effective_foaming_shore_a();
+                          let is_siraya_air = spool.is_siraya_foaming_air();
+                          let is_siraya_95a =
+                            is_siraya_air && spool.material_type.to_uppercase().contains("95A");
+                          let inline_opts: &[(u32, &str)] = if is_siraya_95a {
+                            &[
+                              (90, "🧽 → 90A Base (240°C)"),
+                              (85, "🧽 → 85A (250°C)"),
+                              (80, "🧽 → 80A (260°C)"),
+                              (75, "🧽 → 75A Max Air (270°C)"),
+                            ]
+                          } else if is_siraya_air {
+                            &[
+                              (85, "🧽 85A Base (235°C)"),
+                              (75, "🧽 → 75A (250°C)"),
+                              (70, "🧽 → 70A (260°C)"),
+                              (65, "🧽 → 65A (270°C)"),
+                              (60, "🧽 → 60A Max Air"),
+                            ]
+                          } else {
+                            &[
+                              (92, "🧽 92A Solid"),
+                              (85, "🧽 85A Firm"),
+                              (75, "🧽 75A Midsole"),
+                              (65, "🧽 65A Soft"),
+                              (60, "🧽 60A Max Foam"),
+                            ]
+                          };
+                          let has_exact_opt = inline_opts.iter().any(|(v, _)| *v == cur_sh);
                           html! {
                             <select
+                              key={format!("shore_sel_{}_{}", spool.id, cur_sh)}
                               title="Active-Foaming TPU Target Shore A Hardness (controls Nozzle Temp, Flow Ratio & MVS)"
                               class="bg-primary/15 border border-primary/60 rounded px-2 py-1 text-xs font-bold text-primary cursor-pointer"
                               value={cur_sh.to_string()}
@@ -1382,11 +1411,22 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
                                 }
                               })}
                             >
-                              <option value="92" selected={cur_sh >= 90}>{"🧽 92A Solid"}</option>
-                              <option value="85" selected={(81..90).contains(&cur_sh)}>{"🧽 85A Firm"}</option>
-                              <option value="75" selected={(71..81).contains(&cur_sh)}>{"🧽 75A Midsole"}</option>
-                              <option value="65" selected={(63..71).contains(&cur_sh)}>{"🧽 65A Soft"}</option>
-                              <option value="60" selected={cur_sh < 63}>{"🧽 60A Max Foam"}</option>
+                              {if !has_exact_opt {
+                                html! {
+                                  <option value={cur_sh.to_string()} selected=true>
+                                    {format!("🧽 → {}A Custom", cur_sh)}
+                                  </option>
+                                }
+                              } else {
+                                html! {}
+                              }}
+                              {for inline_opts.iter().map(|(val, label)| {
+                                html! {
+                                  <option key={*val} value={val.to_string()} selected={cur_sh == *val}>
+                                    {*label}
+                                  </option>
+                                }
+                              })}
                             </select>
                           }
                         } else {
@@ -1993,13 +2033,23 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
               crate::models::FilamentSpool::compute_foaming_tpu_curve(cur_shore)
             };
             let density_pct = (flow_comp * 100.0).round() as u32;
-            let shore_presets: [(u32, &str, &str); 5] = if is_siraya_air {
+            let shore_presets: [(u32, &str, &str); 5] = if is_siraya_air
+              && spool.material_type.to_uppercase().contains("95A")
+            {
               [
-                (85, "85A Base (.3mf)", "235°C • 0.85 Flow (Unfoamed Base)"),
-                (75, "75A 250°C (.3mf)", "250°C • 0.67 Flow (Siraya 250C .3mf)"),
-                (70, "70A 260°C (.3mf)", "260°C • 0.56 Flow (Siraya 260C .3mf)"),
-                (65, "65A 270°C (.3mf)", "270°C • 0.52 Flow (Siraya 270C .3mf)"),
-                (60, "60A Max Air", "270°C • 0.50 Flow (Ultra-Soft)"),
+                (90, "→ 90A Base (240°C)", "240°C • 0.80 Flow (Siraya 95A 240C .3mf)"),
+                (85, "→ 85A (250°C)", "250°C • 0.64 Flow (Siraya 95A 250C .3mf)"),
+                (80, "→ 80A (260°C)", "260°C • 0.56 Flow (Siraya 95A 260C .3mf)"),
+                (75, "→ 75A (270°C)", "270°C • 0.52 Flow (Max 95A Foaming)"),
+                (70, "→ 70A Ultra-Soft", "270°C • 0.52 Flow (Clamped 95A Floor)"),
+              ]
+            } else if is_siraya_air {
+              [
+                (85, "85A Base (235°C)", "235°C • 0.96 Flow (Unfoamed Base)"),
+                (75, "→ 75A (250°C)", "250°C • 0.67 Flow (Siraya 250C .3mf)"),
+                (70, "→ 70A (260°C)", "260°C • 0.56 Flow (Siraya 260C .3mf)"),
+                (65, "→ 65A (270°C)", "270°C • 0.52 Flow (Siraya 270C .3mf)"),
+                (60, "→ 60A Max Air", "270°C • 0.50 Flow (Ultra-Soft)"),
               ]
             } else {
               [

@@ -3965,9 +3965,15 @@ mod tests {
     assert_eq!(tpu_air.finish_type, "Foaming");
     assert!(tpu_air.is_siraya_foaming_air());
     assert!(
-      tpu_air.name.contains("Siraya Tech TPU Air 85A 75A"),
+      tpu_air.name.contains("Siraya Tech TPU Air 85A → 75A"),
       "unexpected TPU Air title: {}",
       tpu_air.name
+    );
+    assert!(
+      crate::models::sanitize_profile_filename(&tpu_air.name)
+        .contains("Siraya Tech TPU Air 85A → 75A"),
+      "sanitize_profile_filename must preserve → arrow: {}",
+      crate::models::sanitize_profile_filename(&tpu_air.name)
     );
     assert!((tpu_air.flow_ratio - 0.67).abs() < 0.02);
 
@@ -3987,8 +3993,8 @@ mod tests {
     tpu_air_slider.apply_foaming_shore_hardness(65, &rig.nozzle_type);
     assert_eq!(tpu_air_slider.effective_foaming_shore_a(), 65);
     assert!(
-      tpu_air_slider.name.contains("Siraya Tech TPU Air 85A 65A"),
-      "Shore slider update lost 65A tag: {}",
+      tpu_air_slider.name.contains("Siraya Tech TPU Air 85A → 65A"),
+      "Shore slider update lost → 65A tag: {}",
       tpu_air_slider.name
     );
     tpu_air_slider.apply_brand_change("Generic", &rig.nozzle_type);

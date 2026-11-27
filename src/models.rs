@@ -856,7 +856,7 @@ pub fn sanitize_profile_filename(name: &str) -> String {
     if ch.is_ascii_alphanumeric()
       || matches!(
         ch,
-        ' ' | '-' | '_' | '.' | '+' | '@' | '(' | ')' | '#' | '•'
+        ' ' | '-' | '_' | '.' | '+' | '@' | '(' | ')' | '#' | '•' | '→'
       )
     {
       out.push(ch);
@@ -2057,7 +2057,7 @@ impl FilamentSpool {
         format!("OC - {}{} • {}", prefix_b, clean_mat, right_suffix)
       } else {
         format!(
-          "OC - {}{} {} • {}",
+          "OC - {}{} → {} • {}",
           prefix_b, clean_mat, target_shore_tag, right_suffix
         )
       };

@@ -401,7 +401,7 @@ pub const FINISH_OPTIONS: &[(&str, &str)] = &[
   ("Wood-Filled", "Wood-Filled"),
   ("Metal-Filled", "Metal-Filled"),
   ("Glow-in-the-Dark", "Glow-in-the-Dark"),
-  ("Foaming", "Foaming (LW / Varioshore)"),
+  ("Foaming", "Foaming (Air / LW / VarioShore)"),
   ("Conductive", "Conductive / ESD"),
   ("Marble/Stone/Terracotta", "Marble / Stone / Terracotta"),
   ("Photochromic", "Photochromic (UV Color-Change)"),
