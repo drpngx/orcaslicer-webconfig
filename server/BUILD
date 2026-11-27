@@ -1,5 +1,5 @@
 load("@crate_index//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//:version.bzl", "WEBCONFIG_VERSION")
 
 exports_files(["Cargo.toml"])
@@ -56,4 +56,19 @@ rust_binary(
     ) + [
         ":server_lib",
     ],
+)
+
+rust_test(
+    name = "server_test",
+    crate = ":server_lib",
+    compile_data = [
+        "//:local_slicer_config.json",
+        "//:static/index.html",
+    ],
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+    ),
+    deps = all_crate_deps(
+        normal = True,
+    ),
 )

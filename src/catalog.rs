@@ -1280,4 +1280,122 @@ mod tests {
     assert_eq!(ac_asa.base_nozzle_c, 270);
     assert_eq!(ac_asa.fan_pct, 20);
   }
+
+  #[test]
+  fn test_every_ui_material_dropdown_choice_preserves_identity_and_exports() {
+    let cat = load_merged_catalog();
+    let mut rig04 = crate::models::MachineRig::kobra_s1_hardened_steel_png();
+    rig04.nozzle_type = "diamondback".to_string();
+    rig04.nozzle_material = "Diamondback PCD".to_string();
+    rig04.nozzle_hrc = 68;
+    rig04.nozzle_diameter = "0.4".to_string();
+    rig04.refresh_title_and_notes(true);
+
+    let mut rig06 = rig04.clone();
+    rig06.nozzle_diameter = "0.6".to_string();
+    rig06.refresh_title_and_notes(true);
+
+    // Build the exact same deduplicated dropdown choice list rendered in `filament_tab.rs`.
+    let mut material_choices: Vec<String> = Vec::new();
+    for f in &cat.filaments {
+      let base = f.base_material_code().to_string();
+      if !material_choices
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&base))
+      {
+        material_choices.push(base);
+      }
+    }
+    assert!(
+      material_choices.iter().any(|c| c == "TPU Air 85A"),
+      "UI dropdown must include Siraya Tech TPU Air 85A"
+    );
+    assert!(
+      material_choices.iter().any(|c| c == "TPU for ACE"),
+      "UI dropdown must include Anycubic TPU for ACE"
+    );
+
+    // Representative starting spools across brands & abrasive/foaming states (including the exact
+    // Generic PC-CF starting state that previously collapsed TPU Air into plain Generic TPU).
+    let starter_specs = [
+      ("Generic", "PC-CF"),
+      ("Anycubic", "PLA-CF"),
+      ("Siraya Tech", "TPU Air 85A"),
+    ];
+    let starters: Vec<crate::models::FilamentSpool> = starter_specs
+      .iter()
+      .enumerate()
+      .map(|(idx, (brand, code))| {
+        let entry = cat
+          .filaments
+          .iter()
+          .find(|f| f.brand.eq_ignore_ascii_case(brand) && f.code.eq_ignore_ascii_case(code))
+          .unwrap_or_else(|| panic!("missing starter {}::{}", brand, code));
+        crate::models::FilamentSpool::from_catalog_entry(idx + 1, entry, &rig04.nozzle_type)
+      })
+      .collect();
+
+    for choice in &material_choices {
+      let c_low = choice.to_lowercase();
+      let mut sample_for_export: Option<crate::models::FilamentSpool> = None;
+      for starter in &starters {
+        let mut sp = starter.clone();
+        sp.apply_material_change(choice, &rig04.nozzle_type);
+
+        assert!(
+          sp.material_type.eq_ignore_ascii_case(choice),
+          "Dropdown choice '{}' on starter ({} / {}) collapsed into material_type='{}' (brand='{}', name='{}')",
+          choice,
+          starter.brand,
+          starter.material_type,
+          sp.material_type,
+          sp.brand,
+          sp.name
+        );
+
+        if c_low.contains("air") && (c_low.contains("tpu") || c_low.contains("peba")) {
+          assert_eq!(
+            sp.brand, "Siraya Tech",
+            "Choice '{}' must adopt Siraya Tech brand, got '{}'",
+            choice, sp.brand
+          );
+          assert_eq!(
+            sp.finish_type, "Foaming",
+            "Choice '{}' must use Foaming finish, got '{}'",
+            choice, sp.finish_type
+          );
+          assert!(
+            sp.is_siraya_foaming_air(),
+            "Choice '{}' must be recognized as is_siraya_foaming_air()",
+            choice
+          );
+        }
+        if sample_for_export.is_none() {
+          sample_for_export = Some(sp);
+        }
+      }
+
+      // Verify export on both 0.4mm and 0.6mm rigs emits valid JSON whose `name` matches
+      // `format_concise_title_for_rig` and never emits `filament_vendor`.
+      if let Some(sp) = sample_for_export {
+        for rig in [&rig04, &rig06] {
+          let mut r_sp = sp.clone();
+          r_sp.recompute_for_rig(rig);
+          let expected_title = r_sp.format_concise_title_for_rig(rig);
+          let json_str = crate::threemf::export_standalone_filament_json(&r_sp, rig);
+          let val: serde_json::Value = serde_json::from_str(&json_str).unwrap_or_else(|e| {
+            panic!("Invalid exported JSON for '{}' on {}: {}", choice, rig.name, e)
+          });
+          assert_eq!(
+            val.get("name").and_then(|v| v.as_str()),
+            Some(expected_title.as_str()),
+            "Exported JSON name diverged for dropdown choice '{}' on {}",
+            choice,
+            rig.name
+          );
+          assert!(val.get("filament_vendor").is_none());
+        }
+      }
+    }
+  }
 }

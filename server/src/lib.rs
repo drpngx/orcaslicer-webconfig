@@ -569,24 +569,32 @@ async fn api_local_slicer_save(Json(req): Json<LocalFsSaveRequest>) -> impl Into
   let cfg = load_local_slicer_config();
   let root_path = Path::new(&cfg.local_slicer_directory);
   let state = scan_state().clone();
+  let resp = apply_local_slicer_save_to_dir(root_path, &cfg.local_slicer_directory, &req, &state);
+  let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+  let mut res = Response::new(Body::from(body));
+  res.headers_mut().insert(
+    header::CONTENT_TYPE,
+    HeaderValue::from_static("application/json"),
+  );
+  with_cors(res)
+}
 
+fn apply_local_slicer_save_to_dir(
+  root_path: &Path,
+  display_dir: &str,
+  req: &LocalFsSaveRequest,
+  state: &Arc<Mutex<ServerScanState>>,
+) -> LocalFsSaveResponse {
   let Ok(cap_dir) = Dir::open_ambient_dir(root_path, ambient_authority()) else {
-    let resp = LocalFsSaveResponse {
+    return LocalFsSaveResponse {
       ok: false,
       files_saved: 0,
       files_deleted: 0,
       message: format!(
         "Capability sandbox could not open slicer directory: {}",
-        cfg.local_slicer_directory
+        display_dir
       ),
     };
-    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-    let mut res = Response::new(Body::from(body));
-    res.headers_mut().insert(
-      header::CONTENT_TYPE,
-      HeaderValue::from_static("application/json"),
-    );
-    return with_cors(res);
   };
 
   // Discover all existing `user/<id>/` subdirectories on disk (e.g. `434139` and `default`)
@@ -604,6 +612,64 @@ async fn api_local_slicer_save(Json(req): Json<LocalFsSaveRequest>) -> impl Into
                 existing_user_folders.push(name);
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  // Delete stale WebConfig-managed `OC -` presets BEFORE writing updated files, and skip any
+  // deletion whose subpath is being written in this same request so a save can never erase a
+  // preset it just wrote. Only OC-managed preset paths are honored — user/slicer-created presets
+  // are never deleted.
+  let saved_subpaths: std::collections::HashSet<String> = req
+    .files
+    .iter()
+    .filter_map(|f| {
+      let rel = f.relative_path.replace('\\', "/");
+      rel
+        .strip_prefix("user/")
+        .and_then(|a| a.split_once('/'))
+        .map(|(_, rest)| rest.to_string())
+    })
+    .collect();
+  let mut files_deleted = 0usize;
+  for del_rel in &req.deletions {
+    let rel = del_rel.replace('\\', "/");
+    if !is_allowed_preset_deletion_target(&rel) {
+      continue;
+    }
+    if let Some((_, rest)) = rel.strip_prefix("user/").and_then(|a| a.split_once('/')) {
+      if saved_subpaths.contains(rest) {
+        continue;
+      }
+    }
+
+    let mut target_rels = vec![rel.clone()];
+    if let Some((_src_folder, rest)) = rel.strip_prefix("user/").and_then(|a| a.split_once('/')) {
+      for existing_folder in &existing_user_folders {
+        let mirror_rel = format!("user/{}/{}", existing_folder, rest);
+        if !target_rels.contains(&mirror_rel) {
+          target_rels.push(mirror_rel);
+        }
+      }
+    }
+
+    for target_rel in &target_rels {
+      // Remove the preset file plus its slicer-generated `.info` sibling.
+      let mut candidate_rels = vec![target_rel.clone()];
+      if target_rel.ends_with(".json") {
+        candidate_rels.push(format!("{}.info", target_rel.trim_end_matches(".json")));
+      }
+      for candidate in &candidate_rels {
+        if cap_dir.exists(candidate) && cap_dir.remove_file(candidate).is_ok() {
+          if let Ok(mut guard) = state.lock() {
+            if let Some(ref mut payload) = guard.result {
+              payload.entries.retain(|e| &e.relative_path != candidate);
+            }
+          }
+          if candidate.ends_with(".json") {
+            files_deleted += 1;
           }
         }
       }
@@ -718,69 +784,20 @@ async fn api_local_slicer_save(Json(req): Json<LocalFsSaveRequest>) -> impl Into
     }
   }
 
-  // Delete stale WebConfig-managed `OC -` presets (e.g. `OC - PETG • 0.4 Hardened.json` left over
-  // after a nozzle change renamed every preset), mirroring across every `user/<id>/` folder like
-  // writes above so no orphan copies linger in secondary account folders. Only OC-managed preset
-  // paths are honored — user/slicer-created presets are never deleted.
-  let mut files_deleted = 0usize;
-  for del_rel in &req.deletions {
-    let rel = del_rel.replace('\\', "/");
-    if !is_allowed_preset_deletion_target(&rel) {
-      continue;
-    }
-
-    let mut target_rels = vec![rel.clone()];
-    if let Some((_src_folder, rest)) = rel.strip_prefix("user/").and_then(|a| a.split_once('/')) {
-      for existing_folder in &existing_user_folders {
-        let mirror_rel = format!("user/{}/{}", existing_folder, rest);
-        if !target_rels.contains(&mirror_rel) {
-          target_rels.push(mirror_rel);
-        }
-      }
-    }
-
-    for target_rel in &target_rels {
-      // Remove the preset file plus its slicer-generated `.info` sibling.
-      let mut candidate_rels = vec![target_rel.clone()];
-      if target_rel.ends_with(".json") {
-        candidate_rels.push(format!("{}.info", target_rel.trim_end_matches(".json")));
-      }
-      for candidate in &candidate_rels {
-        if cap_dir.exists(candidate) && cap_dir.remove_file(candidate).is_ok() {
-          if let Ok(mut guard) = state.lock() {
-            if let Some(ref mut payload) = guard.result {
-              payload.entries.retain(|e| &e.relative_path != candidate);
-            }
-          }
-          if candidate.ends_with(".json") {
-            files_deleted += 1;
-          }
-        }
-      }
-    }
-  }
-
   info!(
     "Saved {} modified user configuration files ({} stale OC presets deleted) to '{}' via cap-std",
-    files_saved, files_deleted, cfg.local_slicer_directory
+    files_saved, files_deleted, display_dir
   );
 
-  let resp = LocalFsSaveResponse {
+  LocalFsSaveResponse {
     ok: true,
     files_saved,
     files_deleted,
     message: format!(
       "Saved {} file(s) & deleted {} stale preset(s) in {}",
-      files_saved, files_deleted, cfg.local_slicer_directory
+      files_saved, files_deleted, display_dir
     ),
-  };
-  let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-  let mut res = Response::new(Body::from(body));
-  res.headers_mut().insert(
-    header::CONTENT_TYPE,
-    HeaderValue::from_static("application/json"),
-  );
-  with_cors(res)
+  }
 }
 
 async fn read_roaming_file(Json(req): Json<ExternalFileRequest>) -> impl IntoResponse {
@@ -1712,5 +1729,134 @@ mod tests {
     assert!(!allowed("user/434139/OC - evil.json"));
     assert!(!allowed("user/434139/machine/OC - ../evil.json"));
     assert!(!allowed("system/Anycubic/machine/OC - system.json"));
+  }
+
+  #[test]
+  fn local_slicer_save_mirrors_folders_deletes_stale_and_never_deletes_written_files() {
+    use super::{
+      apply_local_slicer_save_to_dir, LocalFsSaveFileEntry, LocalFsSaveRequest,
+      LocalFsScanProgress, ServerScanState,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+      "orcaslicer_server_save_test_{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    for folder in ["434139", "default"] {
+      std::fs::create_dir_all(tmp_root.join(format!("user/{}/filament", folder))).unwrap();
+    }
+    // Seed a stale Hardened preset + .info sibling, a user-created preset (must never be deleted),
+    // and an existing AnycubicSlicerNext.conf with slicer_uuid (must not be clobbered).
+    for folder in ["434139", "default"] {
+      std::fs::write(
+        tmp_root.join(format!(
+          "user/{}/filament/OC - PETG • 0.4 Hardened.json",
+          folder
+        )),
+        r#"{"name": "OC - PETG • 0.4 Hardened"}"#,
+      )
+      .unwrap();
+      std::fs::write(
+        tmp_root.join(format!(
+          "user/{}/filament/OC - PETG • 0.4 Hardened.info",
+          folder
+        )),
+        "sync_info = update\n",
+      )
+      .unwrap();
+    }
+    std::fs::write(
+      tmp_root.join("user/434139/filament/Anycubic PETG - hotbed.json"),
+      r#"{"name": "Anycubic PETG - hotbed"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+      tmp_root.join("AnycubicSlicerNext.conf"),
+      r#"{"app": {"preset_folder": "434139", "slicer_uuid": "keep-me-123"}, "presets": {"machine": "Old"}}"#,
+    )
+    .unwrap();
+
+    let state = Arc::new(Mutex::new(ServerScanState {
+      progress: LocalFsScanProgress {
+        running: false,
+        done: true,
+        phase: "Done".to_string(),
+        files_read: 0,
+        total_files: 0,
+        current_file: String::new(),
+      },
+      result: None,
+    }));
+
+    // Intentionally include BOTH a genuine stale deletion AND a buggy self-deletion of the file
+    // being written (`OC - Siraya Tech TPU Air 85A 75A • 0.4 Diamondback.json`) plus an attempt
+    // to delete a non-OC user file.
+    let air_rel = "user/434139/filament/OC - Siraya Tech TPU Air 85A 75A • 0.4 Diamondback.json";
+    let air_json = r#"{"name": "OC - Siraya Tech TPU Air 85A 75A • 0.4 Diamondback", "filament_type": ["TPU"]}"#;
+    let req = LocalFsSaveRequest {
+      files: vec![
+        LocalFsSaveFileEntry {
+          relative_path: air_rel.to_string(),
+          content: air_json.to_string(),
+        },
+        LocalFsSaveFileEntry {
+          relative_path: "AnycubicSlicerNext.conf".to_string(),
+          content: r#"{"app": {"preset_folder": "default", "flush_multiplier": "1.000000"}, "presets": {"machine": "OC - Kobra S1 • 0.4 Diamondback"}}"#.to_string(),
+        },
+      ],
+      deletions: vec![
+        "user/434139/filament/OC - PETG • 0.4 Hardened.json".to_string(),
+        // Self-deletion defense-in-depth: even if requested under `user/default/`, must NOT erase written file!
+        "user/default/filament/OC - Siraya Tech TPU Air 85A 75A • 0.4 Diamondback.json".to_string(),
+        // Non-OC user preset must NEVER be deleted!
+        "user/434139/filament/Anycubic PETG - hotbed.json".to_string(),
+      ],
+    };
+
+    let resp = apply_local_slicer_save_to_dir(&tmp_root, "tmp", &req, &state);
+    assert!(resp.ok, "save must succeed: {:?}", resp);
+    assert_eq!(resp.files_deleted, 2, "stale Hardened json deleted in both user folders");
+
+    for folder in ["434139", "default"] {
+      // Written TPU Air preset MUST exist in BOTH folders with exact contents.
+      let written = std::fs::read_to_string(tmp_root.join(format!(
+        "user/{}/filament/OC - Siraya Tech TPU Air 85A 75A • 0.4 Diamondback.json",
+        folder
+      )))
+      .expect("TPU Air file must survive save and be mirrored across folders");
+      assert_eq!(written, air_json);
+      // Stale Hardened preset and its .info sibling MUST be deleted in BOTH folders.
+      assert!(!tmp_root
+        .join(format!(
+          "user/{}/filament/OC - PETG • 0.4 Hardened.json",
+          folder
+        ))
+        .exists());
+      assert!(!tmp_root
+        .join(format!(
+          "user/{}/filament/OC - PETG • 0.4 Hardened.info",
+          folder
+        ))
+        .exists());
+    }
+    // Non-OC user preset MUST survive untouched.
+    assert!(tmp_root
+      .join("user/434139/filament/Anycubic PETG - hotbed.json")
+      .exists());
+    // Synthetic .conf save MUST preserve existing slicer_uuid and preset_folder while updating presets.
+    let conf_val: serde_json::Value = serde_json::from_str(
+      &std::fs::read_to_string(tmp_root.join("AnycubicSlicerNext.conf")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conf_val["app"]["slicer_uuid"].as_str(), Some("keep-me-123"));
+    assert_eq!(conf_val["app"]["preset_folder"].as_str(), Some("434139"));
+    assert_eq!(
+      conf_val["presets"]["machine"].as_str(),
+      Some("OC - Kobra S1 • 0.4 Diamondback")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
   }
 }

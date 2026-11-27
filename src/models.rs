@@ -819,6 +819,31 @@ impl MachineRig {
   }
 }
 
+/// Strips an AnycubicSlicerNext / OrcaSlicer embedded project suffix such as
+/// `(Kobra_ACEPro_10Slot_Loadout (9).3mf)` from the end of a preset name, properly
+/// balancing nested parentheses (like `(9)`) inside the `.3mf` filename.
+pub fn strip_embedded_3mf_suffix(raw: &str) -> &str {
+  let trimmed = raw.trim();
+  let Some(end_idx) = trimmed.find(".3mf)") else {
+    return trimmed;
+  };
+  let prefix = &trimmed[..end_idx];
+  let mut depth: usize = 0;
+  for (idx, ch) in prefix.char_indices().rev() {
+    match ch {
+      ')' => depth += 1,
+      '(' => {
+        if depth == 0 {
+          return prefix[..idx].trim();
+        }
+        depth -= 1;
+      }
+      _ => {}
+    }
+  }
+  trimmed
+}
+
 /// Converts a profile display name into a clean Windows-NTFS-safe `.json` filename,
 /// preserving `•` (since ZIP archives use the `0x0800` UTF-8 flag) while replacing Windows-forbidden
 /// path/filename characters (`:`, `/`, `\`, `*`, `?`, `"`, `<`, `>`, `|`) with `-`.
@@ -1274,6 +1299,11 @@ impl FilamentSpool {
     let catalog = crate::catalog::load_merged_catalog();
     let target_canon = Self::canonical_polymer_key(&self.material_type);
     let cur_finish = self.finish_type.clone();
+    let saved_foaming_shore = if self.is_foaming_tpu() {
+      Some(self.effective_foaming_shore_a())
+    } else {
+      None
+    };
 
     let is_specialty_line = |code: &str| -> bool {
       let up = code.to_uppercase();
@@ -1291,7 +1321,15 @@ impl FilamentSpool {
               .base_material_code()
               .eq_ignore_ascii_case(&self.material_type))
       })
-      // 2. Same canonical polymer within `new_brand` with matching finish (preferring standard lines over ESD/Glow)
+      // 2. Same canonical polymer within `new_brand` with matching finish (preferring canonical base over sub-lines like Rebound TPU)
+      .or_else(|| {
+        catalog.filaments.iter().find(|f| {
+          f.brand.eq_ignore_ascii_case(&norm_b)
+            && f.base_material_code().eq_ignore_ascii_case(target_canon)
+            && f.default_finish.eq_ignore_ascii_case(&cur_finish)
+            && !is_specialty_line(&f.code)
+        })
+      })
       .or_else(|| {
         catalog.filaments.iter().find(|f| {
           f.brand.eq_ignore_ascii_case(&norm_b)
@@ -1318,17 +1356,28 @@ impl FilamentSpool {
 
     if let Some(m) = matched {
       let target_code = m.code.clone();
+      let matched_has_intrinsic_finish = matches!(
+        m.default_finish.as_str(),
+        "Foaming" | "Carbon Fiber" | "Glass Fiber"
+      );
       self.apply_material_change(&target_code, active_nozzle_type);
       self.brand = norm_b;
-      if !cur_finish.eq_ignore_ascii_case(&self.finish_type) {
+      if !cur_finish.eq_ignore_ascii_case(&self.finish_type)
+        && !(matched_has_intrinsic_finish && cur_finish.eq_ignore_ascii_case("Basic"))
+      {
         self.apply_finish_change(&cur_finish, active_nozzle_type);
       }
-      self.name = Self::default_oc_profile_name_with_brand(
-        &self.brand,
-        &self.material_type,
-        &self.finish_type,
-        active_nozzle_type,
-      );
+      if self.is_foaming_tpu() {
+        let shore = saved_foaming_shore.unwrap_or_else(|| self.effective_foaming_shore_a());
+        self.apply_foaming_shore_hardness(shore, active_nozzle_type);
+      } else {
+        self.name = Self::default_oc_profile_name_with_brand(
+          &self.brand,
+          &self.material_type,
+          &self.finish_type,
+          active_nozzle_type,
+        );
+      }
       self.refresh_thermal_deltas(active_nozzle_type);
     } else {
       // Brand has no dedicated catalog entry for this polymer (e.g., Overture + PETG, or Siraya Tech + PETG):
@@ -1343,12 +1392,17 @@ impl FilamentSpool {
       if !cur_finish.eq_ignore_ascii_case(&self.finish_type) {
         self.apply_finish_change(&cur_finish, active_nozzle_type);
       }
-      self.name = Self::default_oc_profile_name_with_brand(
-        &self.brand,
-        &self.material_type,
-        &self.finish_type,
-        active_nozzle_type,
-      );
+      if self.is_foaming_tpu() {
+        let shore = saved_foaming_shore.unwrap_or_else(|| self.effective_foaming_shore_a());
+        self.apply_foaming_shore_hardness(shore, active_nozzle_type);
+      } else {
+        self.name = Self::default_oc_profile_name_with_brand(
+          &self.brand,
+          &self.material_type,
+          &self.finish_type,
+          active_nozzle_type,
+        );
+      }
       self.refresh_thermal_deltas(active_nozzle_type);
     }
   }
@@ -1360,14 +1414,35 @@ impl FilamentSpool {
     let catalog = crate::catalog::load_merged_catalog();
     let norm_brand = Self::normalized_brand(&self.brand);
     let target_canon = Self::canonical_polymer_key(new_material);
-    let mat_entry = catalog
-      .filaments
-      .iter()
-      .find(|f| {
-        f.brand.eq_ignore_ascii_case(&norm_brand)
+    // Exact catalog code / base_material_code matches MUST take priority over fuzzy
+    // `canonical_polymer_key` fallbacks within `norm_brand` — otherwise selecting a vendor-specific
+    // material like `"TPU Air 85A"` on a `"Generic"` spool matches `"Generic" / "TPU"` (Basic)
+    // and silently clobbers TPU Air into plain Generic TPU!
+    let exact_same_brand = catalog.filaments.iter().find(|f| {
+      f.brand.eq_ignore_ascii_case(&norm_brand)
+        && (f.code.eq_ignore_ascii_case(new_material)
+          || f.base_material_code().eq_ignore_ascii_case(new_material))
+    });
+    let exact_generic = if exact_same_brand.is_none() {
+      catalog.filaments.iter().find(|f| {
+        f.brand == "Generic"
           && (f.code.eq_ignore_ascii_case(new_material)
             || f.base_material_code().eq_ignore_ascii_case(new_material))
       })
+    } else {
+      None
+    };
+    let exact_any_vendor = if exact_same_brand.is_none() && exact_generic.is_none() {
+      catalog.filaments.iter().find(|f| {
+        f.code.eq_ignore_ascii_case(new_material)
+          || f.base_material_code().eq_ignore_ascii_case(new_material)
+      })
+    } else {
+      None
+    };
+    let mat_entry = exact_same_brand
+      .or(exact_generic)
+      .or(exact_any_vendor)
       .or_else(|| {
         catalog.filaments.iter().find(|f| {
           f.brand.eq_ignore_ascii_case(&norm_brand)
@@ -1382,29 +1457,28 @@ impl FilamentSpool {
         })
       })
       .or_else(|| {
-        catalog.filaments.iter().find(|f| {
-          f.brand == "Generic"
-            && (f.code.eq_ignore_ascii_case(new_material)
-              || f.base_material_code().eq_ignore_ascii_case(new_material))
-        })
-      })
-      .or_else(|| {
-        catalog
-          .filaments
-          .iter()
-          .find(|f| f.code.eq_ignore_ascii_case(new_material))
-      })
-      .or_else(|| {
         catalog
           .filaments
           .iter()
           .find(|f| Self::canonical_polymer_key(&f.code) == target_canon)
       });
 
-    // Preserve the user's selected brand (do NOT reset `self.brand` to "Generic" when using a generic polymer baseline)
-    self.brand = norm_brand;
-
+    // If the user explicitly selected a non-canonical vendor-exclusive catalog line (e.g. Siraya
+    // Tech `TPU Air 85A` or Anycubic `TPU for ACE`) that does not exist under `norm_brand` or
+    // `Generic`, adopt that entry's vendor brand so vendor base profiles (`Siraya Tech::TPU Air 85A`)
+    // and foaming curves stay intact; for canonical polymer keys (e.g. `APLA`, `PETG`, `PCTG`)
+    // preserve the user's selected brand even when only one vendor has a catalog entry.
     let c = crate::constants::constants();
+    let is_canonical_polymer_code = c
+      .polymers
+      .iter()
+      .any(|p| p.canonical_key.eq_ignore_ascii_case(new_material.trim()));
+    if let Some(vm) = exact_any_vendor.filter(|_| !is_canonical_polymer_code) {
+      self.brand = Self::normalized_brand(&vm.brand);
+    } else {
+      self.brand = norm_brand;
+    }
+
     let fallback_poly = c.lookup_polymer(new_material);
     let (brass_temp, bed_temp, max_vol, fan_pct, dry_c, dry_hr) = if let Some(m) = mat_entry {
       (
@@ -1762,6 +1836,39 @@ impl FilamentSpool {
   }
 
   /// Computes `(brass_base_temp_c, flow_ratio, max_volumetric_speed_mm3s, fan_speed_pct)` for a target Shore A hardness (`55..=92`)
+  /// on Siraya Tech Flex TPU Air 95A (`240–270°C` foaming window, `6.0 mm³/s` MVS, `0mm` retraction).
+  pub fn compute_siraya_foaming_tpu_95a_curve(shore_a: u32) -> (i32, f32, f32, i32) {
+    let s = shore_a.clamp(55, 92) as f32;
+    if s >= 90.0 {
+      (240, 0.80, 6.0, 100)
+    } else if s >= 85.0 {
+      let t = (90.0 - s) / 5.0;
+      (
+        (240.0 + t * 10.0).round() as i32,
+        ((0.80 - t * 0.16) * 100.0).round() / 100.0,
+        6.0,
+        100,
+      )
+    } else if s >= 80.0 {
+      let t = (85.0 - s) / 5.0;
+      (
+        (250.0 + t * 10.0).round() as i32,
+        ((0.64 - t * 0.08) * 100.0).round() / 100.0,
+        6.0,
+        100,
+      )
+    } else {
+      let t = ((80.0 - s) / 5.0).clamp(0.0, 1.0);
+      (
+        (260.0 + t * 10.0).round() as i32,
+        ((0.56 - t * 0.04) * 100.0).round() / 100.0,
+        6.0,
+        100,
+      )
+    }
+  }
+
+  /// Computes `(brass_base_temp_c, flow_ratio, max_volumetric_speed_mm3s, fan_speed_pct)` for a target Shore A hardness (`55..=92`)
   /// on active-foaming / varioShore TPU.
   pub fn compute_foaming_tpu_curve(shore_a: u32) -> (i32, f32, f32, i32) {
     let s = shore_a.clamp(55, 92) as f32;
@@ -1811,7 +1918,34 @@ impl FilamentSpool {
   /// Infers the active Shore A hardness (`60`, `65`, `70`, `75`, `80`, `85`, `92`) of a Foaming TPU spool
   /// from its title tag (e.g. `OC - TPU Foaming 65A • 0.4 Hardened`) or its `brass_base_temp`.
   pub fn effective_foaming_shore_a(&self) -> u32 {
-    // Check explicit target Shore A token in title or material_type (e.g. "-> 75A" or "Foaming 65A")
+    // Scan from the end of `self.name` FIRST so explicit user Shore A slider/preset changes
+    // reflected in `self.name` (e.g. `OC - Siraya Tech TPU Air 85A 65A • 0.4 Diamondback`)
+    // always take priority over a default `-> 75A)` tag inside `self.material_type`.
+    let name_before_paren = self
+      .name
+      .split_once(" (")
+      .map(|(head, _)| head)
+      .unwrap_or(&self.name);
+    let shore_tokens: Vec<u32> = name_before_paren
+      .split_whitespace()
+      .filter_map(|token| {
+        token
+          .strip_suffix('A')
+          .and_then(|num_str| num_str.parse::<u32>().ok())
+          .filter(|val| (55..=92).contains(val))
+      })
+      .collect();
+    if shore_tokens.len() >= 2 {
+      return *shore_tokens.last().unwrap();
+    }
+    if let Some(&val) = shore_tokens.first() {
+      // Skip lone "85A" / "95A" base polymer label in "TPU Air 85A" if there is a foaming temp
+      if !((val == 85 || val == 95) && self.is_siraya_foaming_air() && self.brass_base_temp >= 245)
+      {
+        return val;
+      }
+    }
+    // Fall back to explicit target Shore A token in `material_type` (e.g. "TPU Air 85A (250°C -> 75A)")
     if let Some((_, after_arrow)) = self.material_type.split_once("->") {
       for token in after_arrow.split(|c: char| !c.is_alphanumeric()) {
         if let Some(num_str) = token.strip_suffix('A') {
@@ -1823,22 +1957,18 @@ impl FilamentSpool {
         }
       }
     }
-    for token in self.name.split_whitespace() {
-      if let Some(num_str) = token.strip_suffix('A') {
-        if let Ok(val) = num_str.parse::<u32>() {
-          // Skip "85A" / "95A" base polymer label in "TPU Air 85A" if there is a foaming temp
-          if (val == 85 || val == 95) && self.is_siraya_foaming_air() && self.brass_base_temp >= 245
-          {
-            continue;
-          }
-          if (55..=92).contains(&val) {
-            return val;
-          }
-        }
-      }
-    }
     if self.is_siraya_foaming_air() {
-      if self.brass_base_temp <= 238 {
+      if self.material_type.to_uppercase().contains("95A") {
+        if self.brass_base_temp <= 244 {
+          90
+        } else if self.brass_base_temp <= 254 {
+          85
+        } else if self.brass_base_temp <= 264 {
+          80
+        } else {
+          75
+        }
+      } else if self.brass_base_temp <= 238 {
         85
       } else if self.brass_base_temp <= 254 {
         75
@@ -1868,7 +1998,11 @@ impl FilamentSpool {
     let clamped_shore = shore_a.clamp(55, 92);
     self.finish_type = "Foaming".to_string();
     let (brass_c, flow, mvs, fan_pct) = if self.is_siraya_foaming_air() {
-      Self::compute_siraya_foaming_tpu_curve(clamped_shore)
+      if self.material_type.to_uppercase().contains("95A") {
+        Self::compute_siraya_foaming_tpu_95a_curve(clamped_shore)
+      } else {
+        Self::compute_siraya_foaming_tpu_curve(clamped_shore)
+      }
     } else {
       Self::compute_foaming_tpu_curve(clamped_shore)
     };
@@ -1878,6 +2012,7 @@ impl FilamentSpool {
     self.max_volumetric_speed = mvs;
     self.fan_speed_percent = fan_pct;
     self.required_nozzle_hrc = 3;
+    self.inherits = crate::threemf::resolve_kobra_s1_filament_inherits(self);
     self.recompute_for_nozzle(active_nozzle_type);
 
     let right_suffix = self
@@ -1912,15 +2047,24 @@ impl FilamentSpool {
       .split_once(" (")
       .map(|(head, _)| head)
       .unwrap_or(&self.material_type);
+    let target_shore_tag = format!("{}A", clamped_shore);
+    let already_ends_with_target = clean_mat
+      .trim()
+      .to_uppercase()
+      .ends_with(&target_shore_tag);
     if clean_mat.to_lowercase().contains("air") {
-      self.name = format!(
-        "OC - {}{} {}A • {}",
-        prefix_b, clean_mat, clamped_shore, right_suffix
-      );
+      self.name = if already_ends_with_target {
+        format!("OC - {}{} • {}", prefix_b, clean_mat, right_suffix)
+      } else {
+        format!(
+          "OC - {}{} {} • {}",
+          prefix_b, clean_mat, target_shore_tag, right_suffix
+        )
+      };
     } else {
       self.name = format!(
-        "OC - {}{} Foaming {}A • {}",
-        prefix_b, clean_mat, clamped_shore, right_suffix
+        "OC - {}{} Foaming {} • {}",
+        prefix_b, clean_mat, target_shore_tag, right_suffix
       );
     }
     self.refresh_thermal_deltas(active_nozzle_type);
@@ -2789,11 +2933,8 @@ impl AnycubicSniffedPrinterState {
           if let Some(fnm) = preset.get(key).and_then(|v| v.as_str()) {
             let trimmed = fnm.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('(') {
-              let clean_fnm = trimmed
-                .split_once(".3mf)")
-                .map(|(head, _)| head.rsplit_once('(').map(|(h, _)| h).unwrap_or(head))
-                .unwrap_or(trimmed);
-              f_names.push(clean_fnm.trim().to_string());
+              let clean_fnm = strip_embedded_3mf_suffix(trimmed);
+              f_names.push(clean_fnm.to_string());
             }
           }
         }
@@ -3243,14 +3384,18 @@ impl WebConfigStateSnapshot {
         sp.base_bed_temp = sp.base_bed_temp.clamp(min_b, max_b);
         sp.bed_temp = sp.bed_temp.clamp(min_b, max_b);
         if !sp.is_foaming_tpu() {
-          let noz = sp.nozzle_type.clone();
-          sp.recompute_for_nozzle(&noz);
           if let Some(ref rig_ref) = active_rig_for_fils {
+            sp.recompute_for_rig(rig_ref);
             sp.clamp_to_machine_limits(&rig_ref.printer_model);
+            sp.refresh_thermal_deltas(&rig_ref.nozzle_type);
+          } else {
+            let noz = sp.nozzle_type.clone();
+            sp.recompute_for_nozzle(&noz);
+            sp.refresh_thermal_deltas(&noz);
           }
-          sp.refresh_thermal_deltas(&noz);
         } else {
           if let Some(ref rig_ref) = active_rig_for_fils {
+            sp.name = sp.format_concise_title_for_rig(rig_ref);
             sp.clamp_to_machine_limits(&rig_ref.printer_model);
           }
           if let Some(ref raw) = sp.raw_disk_json {

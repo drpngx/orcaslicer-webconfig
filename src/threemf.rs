@@ -975,6 +975,18 @@ fn resolve_spool_orca_filament_map_and_provenance(
     orca_fil_type.clone()
   };
   let pctg_declared_as_petg = declared_fil_type != orca_fil_type;
+  let is_non_anycubic_rig = rig_opt.map(|r| !is_anycubic_printer_rig(r)).unwrap_or(false);
+  if is_non_anycubic_rig {
+    let mat_up_decl = spool.material_type.trim().to_uppercase();
+    if mat_up_decl.contains("PPA-GF") || mat_up_decl.contains("PPA-RGF") {
+      declared_fil_type = "PPA-GF".to_string();
+    } else if mat_up_decl.contains("PPA-CF")
+      || mat_up_decl.contains("PPA-RCF")
+      || mat_up_decl == "PPA"
+    {
+      declared_fil_type = "PPA-CF".to_string();
+    }
+  }
   let pccf_declared_as_pc = declare_pccf_as_pc && is_reinforced_pc_material(&spool.material_type);
   if pccf_declared_as_pc {
     declared_fil_type = declare_pccf_family_as_pc(&declared_fil_type);
@@ -1421,16 +1433,36 @@ fn resolve_spool_orca_filament_map_and_provenance(
     }
   }
   let is_foaming_spool = is_foaming_tpu || spool.finish_type.eq_ignore_ascii_case("Foaming");
-  if !ov_explicit_aux {
-    if !rig_has_aux_fan || is_warp_prone_spool || is_fiber_pla_spool || is_foaming_spool {
-      seed_map.insert(
-        "additional_cooling_fan_speed".to_string(),
-        serde_json::json!(["0"]),
-      );
-      if parent_had_aux_fan || is_warp_prone_spool || is_fiber_pla_spool || is_foaming_spool {
-        pre_touched_opt_keys.push("additional_cooling_fan_speed".to_string());
-      }
-    } else if let Some(lua_aux) = lua_climate_aux_fan_target {
+  let is_soft_elastomer_spool = is_elastomer_early
+    && !mat_up_for_warp.contains("FOR AMS")
+    && !mat_up_for_warp.contains("FOR ACE")
+    && (mat_up_for_warp.contains("90A")
+      || mat_up_for_warp.contains("85A")
+      || mat_up_for_warp.contains("80A")
+      || mat_up_for_warp.contains("75A")
+      || mat_up_for_warp.contains("70A")
+      || mat_up_for_warp.contains("65A")
+      || mat_up_for_warp.contains("60A"));
+  if !rig_has_aux_fan
+    || is_warp_prone_spool
+    || is_fiber_pla_spool
+    || is_foaming_spool
+    || is_soft_elastomer_spool
+  {
+    seed_map.insert(
+      "additional_cooling_fan_speed".to_string(),
+      serde_json::json!(["0"]),
+    );
+    if parent_had_aux_fan
+      || is_warp_prone_spool
+      || is_fiber_pla_spool
+      || is_foaming_spool
+      || is_soft_elastomer_spool
+    {
+      pre_touched_opt_keys.push("additional_cooling_fan_speed".to_string());
+    }
+  } else if !ov_explicit_aux {
+    if let Some(lua_aux) = lua_climate_aux_fan_target {
       if lua_aux == 0 {
         seed_map.insert(
           "additional_cooling_fan_speed".to_string(),
@@ -1855,6 +1887,15 @@ fn resolve_spool_orca_filament_map_and_provenance(
       opt_touched_merged.insert(fiber_guard_key.to_string());
     }
   }
+  if is_foaming_spool {
+    opt_touched_merged.insert("additional_cooling_fan_speed".to_string());
+    if !is_open_bedslinger {
+      opt_touched_merged.insert("during_print_exhaust_fan_speed".to_string());
+    }
+  }
+  if is_soft_elastomer_spool {
+    opt_touched_merged.insert("additional_cooling_fan_speed".to_string());
+  }
   if is_open_bedslinger {
     for enc_key in [
       "during_print_exhaust_fan_speed",
@@ -1935,10 +1976,14 @@ fn resolve_spool_orca_filament_map_and_provenance(
     && first_str_from_map(&out_map, PCTG_AS_PETG_SIDE_CHANNEL).as_deref() == Some("1");
   let eval_pccf_as_pc = derived_overrides.is_none()
     && first_str_from_map(&out_map, PCCF_AS_PC_SIDE_CHANNEL).as_deref() == Some("1");
+  let mut final_pctg_declared = pctg_declared_as_petg;
   if eval_pctg_as_petg && !pctg_declared_as_petg {
-    declared_fil_type = declare_pctg_family_as_petg(&orca_fil_type);
+    let remapped = declare_pctg_family_as_petg(&orca_fil_type);
+    if remapped != orca_fil_type {
+      declared_fil_type = remapped;
+      final_pctg_declared = true;
+    }
   }
-  let final_pctg_declared = declared_fil_type != orca_fil_type;
   let final_pccf_declared =
     (pccf_declared_as_pc || eval_pccf_as_pc) && is_reinforced_pc_material(&spool.material_type);
   if final_pccf_declared {

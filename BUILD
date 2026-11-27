@@ -132,7 +132,7 @@ rust_binary(
 
 rust_test(
     name = "audit_random_configs_test",
-    timeout = "moderate",
+    timeout = "long",
     crate = ":audit_random_configs",
     data = [
         ":slicer_ground_truth.json",

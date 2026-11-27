@@ -1984,7 +1984,11 @@ pub fn FilamentTab(props: &FilamentTabProps) -> Html {
             let cur_shore = spool.effective_foaming_shore_a();
             let is_siraya_air = spool.is_siraya_foaming_air();
             let (brass_temp, flow_comp, mvs_cap, fan_pct) = if is_siraya_air {
-              crate::models::FilamentSpool::compute_siraya_foaming_tpu_curve(cur_shore)
+              if spool.material_type.to_uppercase().contains("95A") {
+                crate::models::FilamentSpool::compute_siraya_foaming_tpu_95a_curve(cur_shore)
+              } else {
+                crate::models::FilamentSpool::compute_siraya_foaming_tpu_curve(cur_shore)
+              }
             } else {
               crate::models::FilamentSpool::compute_foaming_tpu_curve(cur_shore)
             };

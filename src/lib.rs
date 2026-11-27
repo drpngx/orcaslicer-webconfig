@@ -1015,7 +1015,7 @@ pub fn App() -> Html {
 
         let mut precomputed_fils = std::collections::HashMap::with_capacity(fil_vec.len());
         for (idx, spool) in fil_vec.iter().enumerate() {
-          let title = spool.format_concise_title();
+          let title = spool.format_concise_title_for_rig(&active_rig_val);
           ep_state.set(Some(ExportProgress {
             title: "Exporting OrcaSlicer Config (.zip)".to_string(),
             stage_label: format!(
@@ -1023,7 +1023,7 @@ pub fn App() -> Html {
               idx + 1,
               fil_vec.len()
             ),
-            current_item: title,
+            current_item: title.clone(),
             completed_steps: idx + 1,
             total_steps,
           }));
@@ -1033,7 +1033,7 @@ pub fn App() -> Html {
             &active_rig_val,
             &canonical_overrides,
           );
-          precomputed_fils.insert(spool.id.clone(), fjson);
+          precomputed_fils.insert(title, fjson);
         }
 
         ep_state.set(Some(ExportProgress {
@@ -1849,8 +1849,16 @@ pub fn App() -> Html {
     let filaments = filaments.clone();
     let active_filament_type = active_filament_type.clone();
     let toast = toast_message.clone();
-    Callback::from(move |new_spool: FilamentSpool| {
+    Callback::from(move |mut new_spool: FilamentSpool| {
       let mut list = (*filaments).clone();
+      if list.iter().any(|s| s.id == new_spool.id) {
+        let base_id = new_spool.id.clone();
+        let mut suffix = 2usize;
+        while list.iter().any(|s| s.id == format!("{}_{}", base_id, suffix)) {
+          suffix += 1;
+        }
+        new_spool.id = format!("{}_{}", base_id, suffix);
+      }
       let title = new_spool.format_concise_title();
       if list.is_empty() {
         active_filament_type.set(new_spool.material_type.clone());
@@ -2119,7 +2127,7 @@ pub fn App() -> Html {
 
         let mut precomputed_fils = std::collections::HashMap::with_capacity(fil_vec.len());
         for (idx, spool) in fil_vec.iter().enumerate() {
-          let title = spool.format_concise_title();
+          let title = spool.format_concise_title_for_rig(&active_rig_val);
           ep_state.set(Some(ExportProgress {
             title: "Exporting 3MF Loadout & Syncing Configs".to_string(),
             stage_label: format!(
@@ -2127,7 +2135,7 @@ pub fn App() -> Html {
               idx + 1,
               fil_vec.len()
             ),
-            current_item: title,
+            current_item: title.clone(),
             completed_steps: idx + 1,
             total_steps,
           }));
@@ -2137,7 +2145,7 @@ pub fn App() -> Html {
             &active_rig_val,
             &canonical_overrides,
           );
-          precomputed_fils.insert(spool.id.clone(), fjson);
+          precomputed_fils.insert(title, fjson);
         }
 
         let filename = format!("Kobra_ACEPro_{}Slot_Loadout.3mf", slots_len);
@@ -2301,7 +2309,7 @@ pub fn App() -> Html {
 
         let mut precomputed_fils = std::collections::HashMap::with_capacity(fil_vec.len());
         for (idx, spool) in fil_vec.iter().enumerate() {
-          let title = spool.format_concise_title();
+          let title = spool.format_concise_title_for_rig(&active_rig_val);
           ep_state.set(Some(ExportProgress {
             title: "Saving Configuration & Filaments to Disk".to_string(),
             stage_label: format!(
@@ -2309,7 +2317,7 @@ pub fn App() -> Html {
               idx + 1,
               fil_vec.len()
             ),
-            current_item: title,
+            current_item: title.clone(),
             completed_steps: idx + 1,
             total_steps,
           }));
@@ -2319,7 +2327,7 @@ pub fn App() -> Html {
             &active_rig_val,
             &canonical_overrides,
           );
-          precomputed_fils.insert(spool.id.clone(), fjson);
+          precomputed_fils.insert(title, fjson);
         }
 
         ep_state.set(Some(ExportProgress {

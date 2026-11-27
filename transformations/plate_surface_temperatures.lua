@@ -237,7 +237,11 @@ function apply(config, ctx)
   --    - Low-Tg PLA/PHA/TPU stay at true polymer Tg (45-60°C) so enclosed printers properly remind
   --      the user to vent the lid/exhaust when printing PLA on a heated bed.
   local vit_c = 55
-  if is_pc_family then
+  if string.find(ft, "PPA", 1, true) ~= nil then
+    vit_c = math.max(180, math.max(tex_init, hot_init) + 5)
+  elseif string.find(ft, "PAHT", 1, true) ~= nil then
+    vit_c = math.max(160, math.max(tex_init, hot_init) + 5)
+  elseif is_pc_family then
     vit_c = math.max(120, math.max(tex_init, hot_init) + 5)
   elseif is_pa_family then
     vit_c = math.max(105, math.max(tex_init, hot_init) + 5)
@@ -339,6 +343,31 @@ function apply(config, ctx)
     if cur_nfl < 2 then
       config["close_fan_the_first_x_layers"] = type(config["textured_plate_temp"]) == "table" and { "2" } or "2"
     end
+  end
+
+  local is_foaming = (fin == "FOAMING")
+  local is_soft_elastomer = is_elastomer
+    and (
+      string.find(ft, "90A", 1, true) ~= nil
+      or string.find(ft, "85A", 1, true) ~= nil
+      or string.find(ft, "80A", 1, true) ~= nil
+      or string.find(ft, "75A", 1, true) ~= nil
+      or string.find(ft, "70A", 1, true) ~= nil
+      or string.find(ft, "65A", 1, true) ~= nil
+      or string.find(ft, "60A", 1, true) ~= nil
+    )
+    and string.find(ft, "FOR AMS", 1, true) == nil
+    and string.find(ft, "FOR ACE", 1, true) == nil
+
+  if is_foaming or is_soft_elastomer then
+    config["additional_cooling_fan_speed"] = type(config["textured_plate_temp"]) == "table" and { "0" } or "0"
+  end
+
+  if is_foaming and config["during_print_exhaust_fan_speed"] ~= nil then
+    local cur_exh = scalar_num(config["during_print_exhaust_fan_speed"], 20)
+    local target_exh = (cur_exh <= 0) and 0 or 20
+    local exh_str = fmt_num(target_exh, "%.0f")
+    config["during_print_exhaust_fan_speed"] = type(config["during_print_exhaust_fan_speed"]) == "table" and { exh_str } or exh_str
   end
 
   if ctx and ctx.filament_is_warp_prone == true then

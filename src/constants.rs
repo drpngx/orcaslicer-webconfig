@@ -580,6 +580,10 @@ impl WebConfigConstants {
         .anycubic_system_filament_codes
         .iter()
         .any(|c| c.eq_ignore_ascii_case(mat_trimmed))
+      || self
+        .finish_variant_mappings
+        .values()
+        .any(|v| v.eq_ignore_ascii_case(mat_trimmed))
       || poly
         .gf_tokens
         .iter()

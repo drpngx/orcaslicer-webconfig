@@ -208,6 +208,72 @@ pub fn import_scanned_directory(
     }
   }
 
+  // Deduplicate presets mirrored across `user/<user_folder_id>/` and `user/default/` by
+  // `(is_base, name)`, preferring the primary `user_folder_id` folder over `user/default/`.
+  let prefer_primary_user = |rel: &str| -> bool {
+    rel.starts_with(&format!("user/{}/", user_folder_id))
+  };
+  {
+    let mut best_fil_idx: HashMap<(bool, String), usize> = HashMap::new();
+    let mut keep = vec![true; user_filament_files.len()];
+    for (i, (rel, val, _)) in user_filament_files.iter().enumerate() {
+      let key = (
+        rel.contains("/filament/base/"),
+        extract_str(val, "name").unwrap_or_else(|| rel.clone()),
+      );
+      if let Some(&prev) = best_fil_idx.get(&key) {
+        if prefer_primary_user(rel) && !prefer_primary_user(&user_filament_files[prev].0) {
+          keep[prev] = false;
+          best_fil_idx.insert(key, i);
+        } else {
+          keep[i] = false;
+        }
+      } else {
+        best_fil_idx.insert(key, i);
+      }
+    }
+    let mut keep_iter = keep.into_iter();
+    user_filament_files.retain(|_| keep_iter.next().unwrap_or(true));
+  }
+  {
+    let mut best_mach_idx: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; user_machine_files.len()];
+    for (i, (rel, val)) in user_machine_files.iter().enumerate() {
+      let key = extract_str(val, "name").unwrap_or_else(|| rel.clone());
+      if let Some(&prev) = best_mach_idx.get(&key) {
+        if prefer_primary_user(rel) && !prefer_primary_user(&user_machine_files[prev].0) {
+          keep[prev] = false;
+          best_mach_idx.insert(key, i);
+        } else {
+          keep[i] = false;
+        }
+      } else {
+        best_mach_idx.insert(key, i);
+      }
+    }
+    let mut keep_iter = keep.into_iter();
+    user_machine_files.retain(|_| keep_iter.next().unwrap_or(true));
+  }
+  {
+    let mut best_proc_idx: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; user_process_files.len()];
+    for (i, (rel, val)) in user_process_files.iter().enumerate() {
+      let key = extract_str(val, "name").unwrap_or_else(|| rel.clone());
+      if let Some(&prev) = best_proc_idx.get(&key) {
+        if prefer_primary_user(rel) && !prefer_primary_user(&user_process_files[prev].0) {
+          keep[prev] = false;
+          best_proc_idx.insert(key, i);
+        } else {
+          keep[i] = false;
+        }
+      } else {
+        best_proc_idx.insert(key, i);
+      }
+    }
+    let mut keep_iter = keep.into_iter();
+    user_process_files.retain(|_| keep_iter.next().unwrap_or(true));
+  }
+
   // 1. Reconstruct Machine Rigs (detecting Anycubic Kobra S1 with Hardened Steel Nozzle!)
   let mut machines = Vec::new();
   let mut conflicts = Vec::new();
@@ -267,15 +333,16 @@ pub fn import_scanned_directory(
           "filament_09",
           "filament_10",
           "filament_11",
+          "filament_12",
+          "filament_13",
+          "filament_14",
+          "filament_15",
         ] {
           if let Some(fnm) = preset.get(key).and_then(|v| v.as_str()) {
             let trimmed = fnm.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('(') {
-              let clean_fnm = trimmed
-                .split_once(".3mf)")
-                .map(|(head, _)| head.rsplit_once('(').map(|(h, _)| h).unwrap_or(head))
-                .unwrap_or(trimmed);
-              f_names.push(clean_fnm.trim().to_string());
+              let clean_fnm = crate::models::strip_embedded_3mf_suffix(trimmed);
+              f_names.push(clean_fnm.to_string());
             }
           }
         }
@@ -1259,6 +1326,7 @@ pub fn import_scanned_directory(
     };
     if is_oc_managed_filament {
       let saved_name = sp.name.clone();
+      let saved_brand = sp.brand.clone();
       let saved_color = sp.color_hex.clone();
       let saved_mat = sp.material_type.clone();
       let saved_fin = sp.finish_type.clone();
@@ -1268,6 +1336,7 @@ pub fn import_scanned_directory(
         None
       };
       sp.apply_material_change(&saved_mat, &detected_spool_noz);
+      sp.brand = saved_brand;
       sp.apply_finish_change(&saved_fin, &detected_spool_noz);
       if let Some(shore) = saved_shore {
         if sp.is_foaming_tpu() {
@@ -1473,6 +1542,11 @@ pub fn import_scanned_directory(
   });
   ordered_filaments.extend(extra_filaments);
   let mut filaments = ordered_filaments;
+  // Guarantee unique sequential spool IDs across both conf-bound slots and reserve/extra spools
+  // so UI edits (`on_update_spool`) and export maps never collide on `spool.id`.
+  for (i, sp) in filaments.iter_mut().enumerate() {
+    sp.id = format!("disk_spool_{}", i + 1);
+  }
 
   // Assign exact slot colors and slot labels for the leading slots from `AnycubicSlicerNext.conf`
   for (i, sp) in filaments.iter_mut().enumerate() {
@@ -2131,7 +2205,7 @@ pub fn sync_live_state_to_entries_with_precomputed_filaments(
     .collect();
   let valid_filament_fnames: std::collections::HashSet<String> = filaments
     .iter()
-    .map(|s| crate::models::sanitize_profile_filename(&s.format_concise_title()))
+    .map(|s| crate::models::sanitize_profile_filename(&s.format_concise_title_for_rig(&active_rig)))
     .collect();
   let mut pruned_oc_machine_names: Vec<String> = Vec::new();
   entries.retain(|e| {
@@ -2228,7 +2302,11 @@ pub fn sync_live_state_to_entries_with_precomputed_filaments(
     let fname = crate::models::sanitize_profile_filename(&export_title);
     let default_rel_path = format!("user/{}/filament/{}", user_folder_id, fname);
     let fil_json = precomputed_filament_jsons
-      .and_then(|m| m.get(&spool.id).cloned())
+      .and_then(|m| {
+        m.get(&export_title)
+          .or_else(|| m.get(&spool.id))
+          .cloned()
+      })
       .unwrap_or_else(|| {
         crate::threemf::export_standalone_filament_json_with_overrides(
           spool,
@@ -2271,31 +2349,10 @@ pub fn sync_live_state_to_entries_with_precomputed_filaments(
   } else {
     conf_relative_path.to_string()
   };
-  let selected_slot_indices: Vec<usize> = if filaments.len() <= 9 {
-    (0..filaments.len()).collect()
-  } else {
-    let cap = (active_rig.ace_pro_units.max(1) * 4).clamp(1, 8);
-    let is_soft_flex = |s: &FilamentSpool| -> bool {
-      let mu = s.material_type.to_uppercase();
-      (mu.contains("TPU") || mu.contains("PEBA") || mu.contains("TPE"))
-        && !mu.contains("FOR AMS")
-    };
-    let mut idxs: Vec<usize> = (0..filaments.len())
-      .filter(|&i| !is_soft_flex(&filaments[i]))
-      .take(cap)
-      .collect();
-    if idxs.len() < cap {
-      for i in 0..filaments.len() {
-        if idxs.len() >= cap {
-          break;
-        }
-        if !idxs.contains(&i) {
-          idxs.push(i);
-        }
-      }
-    }
-    idxs
-  };
+  // Preserve all user-configured filament slots (up to 16, matching `filament`..`filament_15`)
+  // in exact user order — never drop Reserve/external spools (e.g. TPU Air / TPU 95A) or
+  // reorder ACE Pro slots (e.g. TPU for ACE) when more than 9 spools are present!
+  let selected_slot_indices: Vec<usize> = (0..filaments.len().min(16)).collect();
   let active_slots: Vec<&FilamentSpool> = selected_slot_indices
     .iter()
     .map(|&i| &filaments[i])
@@ -2527,6 +2584,28 @@ pub fn sync_live_state_to_entries_with_precomputed_filaments(
   for upd_file in apply_pending_updates_to_entries(entries, &filtered_updates) {
     modified_map.insert(upd_file.relative_path, upd_file.content);
   }
+
+  // Never delete any preset path (or mirrored subpath under another `user/<id>/` folder) that is
+  // being written in this same sync plan.
+  let written_subpaths: std::collections::HashSet<String> = modified_map
+    .keys()
+    .filter_map(|p| {
+      p.strip_prefix("user/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, sub)| sub.to_string())
+    })
+    .collect();
+  deletions.retain(|del| {
+    if modified_map.contains_key(del) {
+      return false;
+    }
+    if let Some((_, sub)) = del.strip_prefix("user/").and_then(|r| r.split_once('/')) {
+      if written_subpaths.contains(sub) {
+        return false;
+      }
+    }
+    true
+  });
 
   let mut out: Vec<LocalFsSaveFileEntry> = modified_map
     .into_iter()
@@ -3848,5 +3927,237 @@ mod tests {
       .unwrap()
       .iter()
       .any(|r| r["machine"].as_str() == Some("OC - Kobra S1 • 0.4 Hardened")));
+  }
+
+  #[test]
+  fn test_tpu_air_material_change_and_10slot_export_roundtrip() {
+    let mut rig = MachineRig::kobra_s1_hardened_steel_png();
+    rig.nozzle_type = "diamondback".to_string();
+    rig.nozzle_material = "Diamondback PCD".to_string();
+    rig.nozzle_name = "Diamondback PCD 0.40mm".to_string();
+    rig.nozzle_hrc = 68;
+    rig.ace_pro_units = 2;
+    rig.addons = vec![
+      "flowtech_hotend".to_string(),
+      "microswiss_duct".to_string(),
+      "hollow_front_back_covers".to_string(),
+    ];
+    rig.refresh_title_and_notes(true);
+
+    let cat = crate::catalog::load_merged_catalog();
+    let make_spool = |idx: usize, brand: &str, code: &str| -> FilamentSpool {
+      let entry = cat
+        .filaments
+        .iter()
+        .find(|f| f.brand.eq_ignore_ascii_case(brand) && f.code.eq_ignore_ascii_case(code))
+        .unwrap_or_else(|| panic!("missing catalog filament {}::{}", brand, code));
+      let mut sp = FilamentSpool::from_catalog_entry(idx, entry, &rig.nozzle_type);
+      sp.recompute_for_rig(&rig);
+      sp
+    };
+
+    // Regression #1: Switching a Generic PC-CF spool to Siraya Tech `TPU Air 85A` via
+    // `apply_material_change` must NOT collapse into Generic TPU (Basic).
+    let mut tpu_air = make_spool(9, "Generic", "PC-CF");
+    tpu_air.apply_material_change("TPU Air 85A", &rig.nozzle_type);
+    assert_eq!(tpu_air.brand, "Siraya Tech");
+    assert_eq!(tpu_air.material_type, "TPU Air 85A");
+    assert_eq!(tpu_air.finish_type, "Foaming");
+    assert!(tpu_air.is_siraya_foaming_air());
+    assert!(
+      tpu_air.name.contains("Siraya Tech TPU Air 85A 75A"),
+      "unexpected TPU Air title: {}",
+      tpu_air.name
+    );
+    assert!((tpu_air.flow_ratio - 0.67).abs() < 0.02);
+
+    // Also verify TPU Air 95A (250°C -> 85A) keeps its 95A foaming curve instead of snapping to 235°C/0.96
+    let mut tpu_air_95 = make_spool(11, "Generic", "PLA");
+    tpu_air_95.apply_material_change("TPU Air 95A (250°C -> 85A)", &rig.nozzle_type);
+    assert_eq!(tpu_air_95.brand, "Siraya Tech");
+    assert_eq!(tpu_air_95.finish_type, "Foaming");
+    assert_eq!(tpu_air_95.brass_base_temp, 250);
+    assert!((tpu_air_95.flow_ratio - 0.64).abs() < 0.02);
+
+    // Regression #1b: Changing Shore slider on a `(250°C -> 75A)` catalog entry must NOT snap back
+    // to 75A, and stripping embedded `.3mf)` suffixes with nested `(9)` must recover the exact title.
+    let mut tpu_air_slider = make_spool(12, "Generic", "TPU");
+    tpu_air_slider.apply_material_change("TPU Air 85A (250°C -> 75A)", &rig.nozzle_type);
+    assert_eq!(tpu_air_slider.effective_foaming_shore_a(), 75);
+    tpu_air_slider.apply_foaming_shore_hardness(65, &rig.nozzle_type);
+    assert_eq!(tpu_air_slider.effective_foaming_shore_a(), 65);
+    assert!(
+      tpu_air_slider.name.contains("Siraya Tech TPU Air 85A 65A"),
+      "Shore slider update lost 65A tag: {}",
+      tpu_air_slider.name
+    );
+    tpu_air_slider.apply_brand_change("Generic", &rig.nozzle_type);
+    assert_eq!(tpu_air_slider.finish_type, "Foaming");
+    assert!(
+      tpu_air_slider.name.contains("65A"),
+      "Brand change on foaming TPU must preserve Shore A: {}",
+      tpu_air_slider.name
+    );
+    assert_eq!(
+      crate::models::strip_embedded_3mf_suffix(
+        "OC - TPU • 0.4 Diamondback(Kobra_ACEPro_10Slot_Loadout (9).3mf)"
+      ),
+      "OC - TPU • 0.4 Diamondback"
+    );
+
+    // Regression #2: Full 10-slot loadout (8 ACE Pro slots with TPU for ACE at Slot #3 +
+    // Reserve Slot #9 Siraya Tech TPU Air + Reserve Slot #10 Anycubic TPU 95A).
+    let spools = vec![
+      make_spool(1, "Generic", "PCTG"),
+      make_spool(2, "Generic", "PETG"),
+      make_spool(3, "Anycubic", "TPU for ACE"),
+      make_spool(4, "Anycubic", "PLA-CF"),
+      make_spool(5, "Generic", "PCTG"),
+      make_spool(6, "Generic", "PETG-CF"),
+      make_spool(7, "Generic", "PCTG"),
+      make_spool(8, "Anycubic", "ABS"),
+      tpu_air.clone(),
+      make_spool(10, "Anycubic", "TPU 95A"),
+    ];
+    let procs = ProcessProfile::get_default_processes();
+    let flush_matrix = vec!["150".to_string(); spools.len() * spools.len()];
+    let mut precomputed = HashMap::new();
+    for sp in &spools {
+      let title = sp.format_concise_title_for_rig(&rig);
+      let j = crate::threemf::export_standalone_filament_json_with_overrides(
+        sp,
+        &rig,
+        &serde_json::Map::new(),
+      );
+      precomputed.insert(title, j);
+    }
+
+    let mut entries = Vec::new();
+    let plan = sync_live_state_to_entries_with_precomputed_filaments(
+      &mut entries,
+      std::slice::from_ref(&rig),
+      &rig.id,
+      &spools,
+      &procs,
+      &procs[0].id,
+      &flush_matrix,
+      1.0,
+      "AnycubicSlicerNext.conf",
+      &[],
+      &serde_json::Map::new(),
+      &HashMap::new(),
+      Some(&precomputed),
+    );
+
+    let air_title = tpu_air.format_concise_title_for_rig(&rig);
+    let air_fname = crate::models::sanitize_profile_filename(&air_title);
+    let air_entry = entries
+      .iter()
+      .find(|e| e.filename == air_fname)
+      .unwrap_or_else(|| panic!("Missing TPU Air file '{}' in exported entries!", air_fname));
+    let air_val: serde_json::Value = serde_json::from_slice(&air_entry.bytes).unwrap();
+    assert_eq!(air_val["name"].as_str(), Some(air_title.as_str()));
+    assert_eq!(air_val["filament_type"][0].as_str(), Some("TPU"));
+    assert_eq!(air_val["filament_flow_ratio"][0].as_str(), Some("0.67"));
+    assert_eq!(air_val["filament_retraction_length"][0].as_str(), Some("0"));
+    assert_eq!(air_val["filament_z_hop"][0].as_str(), Some("0"));
+    assert_eq!(air_val["additional_cooling_fan_speed"][0].as_str(), Some("0"));
+    assert!(
+      !plan.deletions.iter().any(|d| d.contains(&air_fname)),
+      "TPU Air must never be marked for deletion: {:?}",
+      plan.deletions
+    );
+
+    // Verify AnycubicSlicerNext.conf keeps ALL 10 slots in exact order (TPU for ACE stays Slot #3,
+    // TPU Air stays Slot #9, TPU 95A stays Slot #10).
+    let conf_entry = entries
+      .iter()
+      .find(|e| e.filename == "AnycubicSlicerNext.conf")
+      .unwrap();
+    let conf_json: serde_json::Value =
+      serde_json::from_str(&String::from_utf8_lossy(&conf_entry.bytes)).unwrap();
+    let p0 = &conf_json["anycubic_presets"][0];
+    assert_eq!(
+      p0["filament_02"].as_str(),
+      Some("OC - Anycubic TPU for ACE • 0.4 Diamondback")
+    );
+    assert_eq!(p0["filament_08"].as_str(), Some(air_title.as_str()));
+    assert_eq!(
+      p0["filament_09"].as_str(),
+      Some("OC - Anycubic TPU 95A • 0.4 Diamondback")
+    );
+
+    // Regression #3: Mirroring into `user/434139/` + `user/default/` and re-importing must
+    // deduplicate presets, keep unique spool IDs, and preserve TPU Air 75A on Diamondback.
+    let mut mirrored = entries.clone();
+    for e in &entries {
+      if let Some(rest) = e.relative_path.strip_prefix("user/default/") {
+        mirrored.push(ScannedFileEntry {
+          relative_path: format!("user/434139/{}", rest),
+          filename: e.filename.clone(),
+          bytes: e.bytes.clone(),
+        });
+      }
+    }
+    let reimported = import_scanned_directory(&mirrored).unwrap();
+    assert_eq!(
+      reimported.filaments.len(),
+      10,
+      "Mirrored user/434139 + user/default folders must not duplicate filaments"
+    );
+    let unique_ids: std::collections::HashSet<&str> =
+      reimported.filaments.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), reimported.filaments.len());
+    let reimported_air = &reimported.filaments[8];
+    assert_eq!(reimported_air.brand, "Siraya Tech");
+    assert_eq!(reimported_air.finish_type, "Foaming");
+    assert_eq!(reimported_air.effective_foaming_shore_a(), 75);
+    assert_eq!(reimported_air.name, air_title);
+
+    // Regression #4: Syncing on a 0.6mm rig must NOT schedule the newly written 0.6mm TPU Air
+    // file for deletion.
+    let mut rig06 = rig.clone();
+    rig06.nozzle_diameter = "0.6".to_string();
+    rig06.refresh_title_and_notes(true);
+    let mut entries06 = Vec::new();
+    let _first = sync_live_state_to_entries(
+      &mut entries06,
+      std::slice::from_ref(&rig06),
+      &rig06.id,
+      &spools,
+      &procs,
+      &procs[0].id,
+      &flush_matrix,
+      1.0,
+      "AnycubicSlicerNext.conf",
+      &[],
+      &serde_json::Map::new(),
+    );
+    let second = sync_live_state_to_entries(
+      &mut entries06,
+      std::slice::from_ref(&rig06),
+      &rig06.id,
+      &spools,
+      &procs,
+      &procs[0].id,
+      &flush_matrix,
+      1.0,
+      "AnycubicSlicerNext.conf",
+      &[],
+      &serde_json::Map::new(),
+    );
+    let air06_fname =
+      crate::models::sanitize_profile_filename(&tpu_air.format_concise_title_for_rig(&rig06));
+    assert!(
+      entries06.iter().any(|e| e.filename == air06_fname),
+      "0.6mm TPU Air file '{}' must exist after second sync",
+      air06_fname
+    );
+    assert!(
+      !second.deletions.iter().any(|d| d.contains(&air06_fname)),
+      "0.6mm TPU Air file '{}' must never be in deletions: {:?}",
+      air06_fname,
+      second.deletions
+    );
   }
 }

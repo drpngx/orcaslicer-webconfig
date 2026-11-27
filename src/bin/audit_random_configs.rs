@@ -1,6 +1,7 @@
 use orcaslicer_webconfig::catalog::{load_merged_catalog, FILAMENT_BRAND_OPTIONS, FINISH_OPTIONS};
 use orcaslicer_webconfig::dir_import::{
-  import_scanned_directory, sync_live_state_to_entries,
+  build_directory_backup_zip, extract_directory_backup_zip, import_scanned_directory,
+  sync_live_state_to_entries, sync_live_state_to_entries_with_precomputed_filaments,
   sync_live_state_to_entries_with_process_overrides,
 };
 use orcaslicer_webconfig::fs_access::ScannedFileEntry;
@@ -558,14 +559,28 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
     };
     let allow_abrasive = final_hrc >= 55;
 
-    let slot_count = match cfg_idx % 4 {
-      0 => 9, // 2x ACE Pro + 1 External Spool Holder (9-slot)
-      1 => 8, // 2x ACE Pro (8-slot)
-      2 => 6, // 1x ACE Pro + 2 Reserve (6-slot)
-      _ => 4, // 1x ACE Pro (4-slot)
+    let slot_count = match cfg_idx % 6 {
+      0 => 10, // 2x ACE Pro + 2 Reserve/External spools (10-slot — real user loadout!)
+      1 => 12, // 2x ACE Pro + 4 Reserve/External spools (12-slot)
+      2 => 9,  // 2x ACE Pro + 1 External Spool Holder (9-slot)
+      3 => 8,  // 2x ACE Pro (8-slot)
+      4 => 6,  // 1x ACE Pro + 2 Reserve (6-slot)
+      _ => 4,  // 1x ACE Pro (4-slot)
     };
     rig.ace_pro_units = if slot_count >= 8 { 2 } else { 1 };
     let ams_capacity = rig.ace_pro_units * 4;
+    // Exercise non-0.4mm nozzle diameters (`0.6`) on machines that ship a real 0.6 nozzle preset
+    // so pruning, line widths, and `format_concise_title_for_rig` are audited across diameters.
+    if cfg_idx % 5 == 0 {
+      if let Some(cm) = catalog.find_machine(&rig.printer_model) {
+        let cand_06 = format!("{} 0.6 nozzle", cm.name);
+        if cm.machine_presets.contains(&cand_06) {
+          rig.nozzle_diameter = "0.6".to_string();
+          rig.nozzle_name = format!("{} 0.60mm", rig.nozzle_material);
+          rig.refresh_title_and_notes(true);
+        }
+      }
+    }
     if cfg_idx % 3 == 0 {
       rig.addons = vec![
         "flowtech_hotend".to_string(),
@@ -594,7 +609,7 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
       let (mn_bed, _) = FilamentSpool::polymer_safe_bed_bounds(m);
       mn_noz <= rig_mc.max_hotend_temp_c
         && mn_bed <= rig_mc.max_bed_temp_c
-        && (poly.default_brass_nozzle_c - 10) <= rig_mc.max_hotend_temp_c
+        && poly.default_brass_nozzle_c <= rig_mc.max_hotend_temp_c
     };
     let compat_core_materials: Vec<&str> = core_materials
       .iter()
@@ -626,82 +641,152 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
 
       // Step B: settle on the target material, finish, and brand for this slot
       let in_active_ams = slot_i < ams_capacity;
-      let mut target_mat = if allow_abrasive {
-        *rng.choose(&compat_core_materials)
+      // On Reserve slots of rigs with hotend >= 270°C, explicitly exercise selecting real
+      // vendor-specific Siraya Tech TPU Air dropdown codes from a Generic spool so any regression
+      // that silently collapses TPU Air into plain Generic TPU fails immediately!
+      let vendor_air_codes = [
+        "TPU Air 85A",
+        "TPU Air 85A (260°C -> 70A)",
+        "TPU Air 95A (250°C -> 85A)",
+        "Roamr TPU Air HR 80A",
+      ];
+      let exercise_vendor_air = !in_active_ams
+        && rig_mc.max_hotend_temp_c >= 270
+        && (slot_i == ams_capacity || rng.next_usize(3) == 0);
+      if exercise_vendor_air {
+        let air_code = *rng.choose(&vendor_air_codes);
+        sp.brand = "Generic".to_string();
+        sp.apply_material_change(air_code, &rig.nozzle_type);
+        assert!(
+          sp.material_type.eq_ignore_ascii_case(air_code),
+          "Config #{} slot #{}: apply_material_change('{}') on Generic spool collapsed into '{}'",
+          cfg_idx,
+          slot_i + 1,
+          air_code,
+          sp.material_type
+        );
+        assert_eq!(
+          sp.brand, "Siraya Tech",
+          "Config #{} slot #{}: '{}' must adopt Siraya Tech brand, got '{}'",
+          cfg_idx,
+          slot_i + 1,
+          air_code,
+          sp.brand
+        );
+        assert_eq!(
+          sp.finish_type, "Foaming",
+          "Config #{} slot #{}: '{}' must use Foaming finish, got '{}'",
+          cfg_idx,
+          slot_i + 1,
+          air_code,
+          sp.finish_type
+        );
+        assert!(
+          sp.is_siraya_foaming_air(),
+          "Config #{} slot #{}: '{}' must be recognized as Siraya Tech foaming Air",
+          cfg_idx,
+          slot_i + 1,
+          air_code
+        );
       } else {
-        *rng.choose(&compat_non_abrasive_materials)
-      };
-      // Soft TPU (TPU 95A / TPU 90A / TPU 85A / PEBA) belongs in Reserve slots outside active AMS; active AMS slots use TPU for AMS
-      if in_active_ams && matches!(target_mat, "TPU 95A" | "TPU 90A" | "TPU 85A" | "PEBA") {
-        target_mat = "TPU for AMS";
-      }
-      // Guarantee that config_001..config_010 explicitly test PHA, TPU for AMS, and PETG combinations
-      if cfg_idx <= 10 {
-        match slot_i {
-          0 => target_mat = "TPU for AMS",
-          1 => target_mat = "PETG",
-          2 => target_mat = "PHA",
-          3 => target_mat = "PLA+",
-          _ => {}
-        }
-      }
-
-      sp.apply_material_change(target_mat, &rig.nozzle_type);
-
-      let target_brand = *rng.choose(&brands);
-      sp.apply_brand_change(target_brand, &rig.nozzle_type);
-
-      let mat_up = sp.material_type.to_uppercase();
-      let target_finish = if mat_up.contains("-CF") || mat_up.contains("CARBON") {
-        "Carbon Fiber"
-      } else if mat_up.contains("-GF") || mat_up.contains("GLASS") {
-        "Glass Fiber"
-      } else if !allow_abrasive {
-        *rng.choose(&non_abrasive_finishes)
-      } else {
-        let cand = *rng.choose(&hardened_finishes);
-        // Avoid leaving soft Foaming TPU in an active AMS slot without high-shore setting
-        if in_active_ams && cand == "Foaming" && sp.material_type.contains("TPU") {
-          "Basic"
+        let mut target_mat = if allow_abrasive {
+          *rng.choose(&compat_core_materials)
         } else {
-          cand
+          *rng.choose(&compat_non_abrasive_materials)
+        };
+        // Soft TPU (TPU 95A / TPU 90A / TPU 85A / PEBA) belongs in Reserve slots outside active AMS;
+        // active AMS slots test both `TPU for AMS` and Anycubic's `TPU for ACE`.
+        if in_active_ams && matches!(target_mat, "TPU 95A" | "TPU 90A" | "TPU 85A" | "PEBA") {
+          target_mat = if rig.printer_model.contains("Anycubic") && rng.next_usize(2) == 0 {
+            "TPU for ACE"
+          } else {
+            "TPU for AMS"
+          };
         }
-      };
-      sp.apply_finish_change(target_finish, &rig.nozzle_type);
+        // Guarantee that config_001..config_010 explicitly test PHA, TPU for AMS / ACE, and PETG combinations
+        if cfg_idx <= 10 {
+          match slot_i {
+            0 => {
+              target_mat = if rig.printer_model.contains("Anycubic") && cfg_idx % 2 == 0 {
+                "TPU for ACE"
+              } else {
+                "TPU for AMS"
+              };
+            }
+            1 => target_mat = "PETG",
+            2 => target_mat = "PHA",
+            3 => target_mat = "PLA+",
+            _ => {}
+          }
+        }
 
-      // Switch brand one more time AFTER selecting material & finish to verify brand switching preserves polymer
-      let final_brand = *rng.choose(&brands);
-      let expected_canon_before_brand = FilamentSpool::canonical_polymer_key(&sp.material_type);
-      sp.apply_brand_change(final_brand, &rig.nozzle_type);
-      let after_up = sp.material_type.to_uppercase();
-      if after_up.contains("-CF") || after_up.contains("-RCF") || after_up.contains("CARBON") {
-        sp.apply_finish_change("Carbon Fiber", &rig.nozzle_type);
-      } else if after_up.contains("-GF") || after_up.contains("-RGF") || after_up.contains("GLASS")
-      {
-        sp.apply_finish_change("Glass Fiber", &rig.nozzle_type);
-      } else if !orcaslicer_webconfig::constants::constants()
-        .is_finish_compatible_with_polymer(&sp.finish_type, &sp.material_type)
-      {
-        sp.apply_finish_change("Basic", &rig.nozzle_type);
-      }
-      assert_eq!(
-        FilamentSpool::canonical_polymer_key(&sp.material_type),
-        expected_canon_before_brand,
-        "Config #{}: Brand change to '{}' mutated polymer from '{}' to '{}'",
-        cfg_idx,
-        final_brand,
-        expected_canon_before_brand,
-        sp.material_type
-      );
-      if !allow_abrasive && sp.required_nozzle_hrc > final_hrc {
-        sp.apply_finish_change("Basic", &rig.nozzle_type);
-      }
+        sp.apply_material_change(target_mat, &rig.nozzle_type);
+        assert!(
+          sp.material_type.eq_ignore_ascii_case(target_mat),
+          "Config #{} slot #{}: apply_material_change('{}') mutated material_type to '{}'",
+          cfg_idx,
+          slot_i + 1,
+          target_mat,
+          sp.material_type
+        );
 
-      // Exercise active-foaming Shore A hardness curves (60A..85A) on reserve-slot Foaming TPU/PEBA
-      if !in_active_ams && sp.is_foaming_tpu() {
-        let shore_choices = [60u32, 65, 70, 75, 85];
-        let shore = *rng.choose(&shore_choices);
-        sp.apply_foaming_shore_hardness(shore, &rig.nozzle_type);
+        let target_brand = *rng.choose(&brands);
+        sp.apply_brand_change(target_brand, &rig.nozzle_type);
+
+        let mat_up = sp.material_type.to_uppercase();
+        let target_finish = if mat_up.contains("-CF") || mat_up.contains("CARBON") {
+          "Carbon Fiber"
+        } else if mat_up.contains("-GF") || mat_up.contains("GLASS") {
+          "Glass Fiber"
+        } else if !allow_abrasive {
+          *rng.choose(&non_abrasive_finishes)
+        } else {
+          let cand = *rng.choose(&hardened_finishes);
+          // Avoid leaving soft Foaming TPU in an active AMS slot without high-shore setting
+          if in_active_ams && cand == "Foaming" && sp.material_type.contains("TPU") {
+            "Basic"
+          } else {
+            cand
+          }
+        };
+        sp.apply_finish_change(target_finish, &rig.nozzle_type);
+
+        // Switch brand one more time AFTER selecting material & finish to verify brand switching preserves polymer
+        let final_brand = *rng.choose(&brands);
+        let expected_canon_before_brand = FilamentSpool::canonical_polymer_key(&sp.material_type);
+        sp.apply_brand_change(final_brand, &rig.nozzle_type);
+        let after_up = sp.material_type.to_uppercase();
+        if after_up.contains("-CF") || after_up.contains("-RCF") || after_up.contains("CARBON") {
+          sp.apply_finish_change("Carbon Fiber", &rig.nozzle_type);
+        } else if after_up.contains("-GF")
+          || after_up.contains("-RGF")
+          || after_up.contains("GLASS")
+        {
+          sp.apply_finish_change("Glass Fiber", &rig.nozzle_type);
+        } else if !orcaslicer_webconfig::constants::constants()
+          .is_finish_compatible_with_polymer(&sp.finish_type, &sp.material_type)
+        {
+          sp.apply_finish_change("Basic", &rig.nozzle_type);
+        }
+        assert_eq!(
+          FilamentSpool::canonical_polymer_key(&sp.material_type),
+          expected_canon_before_brand,
+          "Config #{}: Brand change to '{}' mutated polymer from '{}' to '{}'",
+          cfg_idx,
+          final_brand,
+          expected_canon_before_brand,
+          sp.material_type
+        );
+        if !allow_abrasive && sp.required_nozzle_hrc > final_hrc {
+          sp.apply_finish_change("Basic", &rig.nozzle_type);
+        }
+
+        // Exercise active-foaming Shore A hardness curves (60A..85A) on reserve-slot Foaming TPU/PEBA
+        if !in_active_ams && sp.is_foaming_tpu() {
+          let shore_choices = [60u32, 65, 70, 75, 85];
+          let shore = *rng.choose(&shore_choices);
+          sp.apply_foaming_shore_hardness(shore, &rig.nozzle_type);
+        }
       }
 
       if !catalog.standard_colors.is_empty() {
@@ -1017,7 +1102,19 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
         bytes: stale_conf.to_vec(),
       });
     }
-    let save_files = sync_live_state_to_entries_with_process_overrides(
+    // Exercise the exact `precomputed_fils` path used by the UI (`on_backup_zip`, `on_export_3mf`,
+    // `on_commit_save`) AND build the `.zip` backup archive!
+    let mut precomputed_fils = HashMap::with_capacity(spools.len());
+    for sp in &spools {
+      let title = sp.format_concise_title_for_rig(&rig);
+      let fjson = orcaslicer_webconfig::threemf::export_standalone_filament_json_with_overrides(
+        sp,
+        &rig,
+        &derived_overrides,
+      );
+      precomputed_fils.insert(title, fjson);
+    }
+    let save_files = sync_live_state_to_entries_with_precomputed_filaments(
       &mut entries,
       std::slice::from_ref(&rig),
       &rig.id,
@@ -1030,19 +1127,23 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
       &[],
       &derived_overrides,
       &per_proc_overrides,
+      Some(&precomputed_fils),
     );
+    let backup_zip_bytes = build_directory_backup_zip(&entries);
+    fs::write(cfg_dir.join("backup_export.zip"), &backup_zip_bytes)
+      .expect("Failed to write backup_export.zip");
 
+    for del_rel in &save_files.deletions {
+      let full_path = cfg_dir.join(del_rel);
+      let _ = fs::remove_file(&full_path);
+      let _ = fs::remove_file(full_path.with_extension("info"));
+    }
     for sf in &save_files.files {
       let full_path = cfg_dir.join(&sf.relative_path);
       if let Some(parent) = full_path.parent() {
         fs::create_dir_all(parent).expect("Failed to create parent dir");
       }
       fs::write(&full_path, &sf.content).expect("Failed to write save file");
-    }
-    for del_rel in &save_files.deletions {
-      let full_path = cfg_dir.join(del_rel);
-      let _ = fs::remove_file(&full_path);
-      let _ = fs::remove_file(full_path.with_extension("info"));
     }
 
     // Also write `project_settings.config` (3MF config), `project_export.3mf`, and `orcaslicer_webconfig.json`
@@ -1212,7 +1313,8 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
       .first()
       .expect("Missing machine rig in snapshot");
 
-    // 2. Audit every filament JSON file in user/default/filament/
+    // 2. Audit every filament JSON file in user/default/filament/ AND verify EVERY spool in
+    // `snap.filaments` actually exists on disk and inside `backup_export.zip` (never silently dropped!).
     let fil_dir = cfg_dir.join("user/default/filament");
     let mut fil_files: Vec<PathBuf> = fs::read_dir(&fil_dir)
       .expect("Missing filament dir")
@@ -1220,6 +1322,35 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
       .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
       .collect();
     fil_files.sort();
+    let zip_raw = fs::read(cfg_dir.join("backup_export.zip")).expect("Missing backup_export.zip");
+    let zip_entries = extract_directory_backup_zip(&zip_raw).unwrap_or_else(|e| {
+      panic!("[{}] Failed to extract backup_export.zip: {}", cfg_name, e)
+    });
+    for (s_idx, sp) in snap.filaments.iter().enumerate() {
+      let exp_title = sp.format_concise_title_for_rig(rig);
+      let exp_fname = orcaslicer_webconfig::models::sanitize_profile_filename(&exp_title);
+      let disk_path = fil_dir.join(&exp_fname);
+      if !disk_path.exists() {
+        cfg_failures.push(format!(
+          "[{}] Slot #{} filament '{}' ({}) is MISSING from exported disk dir (expected '{}')",
+          cfg_name,
+          s_idx + 1,
+          exp_title,
+          sp.material_type,
+          disk_path.display()
+        ));
+      }
+      if !zip_entries.iter().any(|e| e.filename == exp_fname) {
+        cfg_failures.push(format!(
+          "[{}] Slot #{} filament '{}' ({}) is MISSING from backup_export.zip (expected '{}')",
+          cfg_name,
+          s_idx + 1,
+          exp_title,
+          sp.material_type,
+          exp_fname
+        ));
+      }
+    }
 
     let mut slot_summaries = Vec::new();
     let mut standard_ams_temps_and_ranges: Vec<(String, i32, i32, i32)> = Vec::new();
@@ -1539,8 +1670,13 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
             || r.id.contains("structural_strength")
             || r.lua_code.contains("_structural_fan_cut_pct"))
       });
+      let weather_rule_enabled = snap
+        .rules
+        .iter()
+        .any(|r| r.id == "weather_climate_adjustment" && r.enabled);
       if rig.kinematics.contains("Aux Cooling")
         && rig.ambient_temp_c >= 26
+        && weather_rule_enabled
         && !has_glass_or_struct_fan_override
         && matches!(FilamentSpool::canonical_polymer_key(mat_for_bounds), "PLA" | "PLA+" | "PHA")
         && !mat_for_bounds.to_uppercase().contains("-CF")
@@ -1838,6 +1974,24 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
           ));
         }
       }
+      if canon == "PPA-CF" {
+        if let Some(vit) =
+          first_str_val(&val, "temperature_vitrification").and_then(|s| s.parse::<i32>().ok())
+        {
+          if vit < 180 {
+            cfg_failures.push(format!(
+              "[{}] Exotic semi-aromatic PPA-CF '{}' has low temperature_vitrification={}°C (expected >= 180°C)",
+              cfg_name, name, vit
+            ));
+          }
+        }
+        if !rig.printer_model.to_lowercase().contains("anycubic") && ftype != "PPA-CF" {
+          cfg_failures.push(format!(
+            "[{}] PPA-CF '{}' on non-Anycubic rig '{}' downgraded filament_type to '{}' (expected 'PPA-CF')",
+            cfg_name, name, rig.printer_model, ftype
+          ));
+        }
+      }
       if canon == "PPA-CF"
         && machine_max_c >= 300
         && rig.nozzle_type.contains("hardened")
@@ -1855,21 +2009,64 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
           ));
         }
       }
-      if fin_for_bounds.eq_ignore_ascii_case("Foaming")
-        && !snap
-          .rules
-          .iter()
-          .any(|r| r.enabled && r.id.contains("rig_addons_cooling"))
-      {
-        if let Some(fv) = first_str_val(&val, "additional_cooling_fan_speed")
-          .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok())
-        {
-          if fv > 0.0 {
+      if fin_for_bounds.eq_ignore_ascii_case("Foaming") {
+        let aux_str = first_str_val(&val, "additional_cooling_fan_speed");
+        let aux_num = aux_str
+          .as_deref()
+          .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok());
+        if aux_num != Some(0.0) {
+          cfg_failures.push(format!(
+            "[{}] Active-foaming filament '{}' must explicitly export additional_cooling_fan_speed='0' (got {:?}; omitting it inherits 60-70% aux fan from stock TPU parent and quenches cell expansion)",
+            cfg_name, name, aux_str
+          ));
+        }
+        if !rig.is_bedslinger() {
+          let exh_str = first_str_val(&val, "during_print_exhaust_fan_speed");
+          let exh_num = exh_str
+            .as_deref()
+            .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok());
+          if !exh_num.map(|v| (0.0..=20.0).contains(&v)).unwrap_or(false) {
             cfg_failures.push(format!(
-              "[{}] Active-foaming filament '{}' has additional_cooling_fan_speed={}% > 0% (quenches Varioshore/LW cell expansion)",
-              cfg_name, name, fv
+              "[{}] Active-foaming filament '{}' on enclosed '{}' must explicitly export during_print_exhaust_fan_speed in 0..=20% (got {:?})",
+              cfg_name, name, rig.printer_model, exh_str
             ));
           }
+        }
+        let tokens: Vec<&str> = name.split_whitespace().collect();
+        for win in tokens.windows(2) {
+          if win[0].eq_ignore_ascii_case(win[1])
+            && win[0].ends_with('A')
+            && win[0][..win[0].len() - 1].chars().all(|c| c.is_ascii_digit())
+          {
+            cfg_failures.push(format!(
+              "[{}] Active-foaming filament '{}' has duplicate Shore token '{} {}'",
+              cfg_name, name, win[0], win[1]
+            ));
+          }
+        }
+      }
+      let mat_up_soft = mat_for_bounds.to_uppercase();
+      let is_soft_tpu = orcaslicer_webconfig::constants::constants()
+        .is_elastomer_family_material(mat_for_bounds)
+        && !mat_up_soft.contains("FOR AMS")
+        && !mat_up_soft.contains("FOR ACE")
+        && (mat_up_soft.contains("90A")
+          || mat_up_soft.contains("85A")
+          || mat_up_soft.contains("80A")
+          || mat_up_soft.contains("75A")
+          || mat_up_soft.contains("70A")
+          || mat_up_soft.contains("65A")
+          || mat_up_soft.contains("60A"));
+      if is_soft_tpu {
+        let aux_str = first_str_val(&val, "additional_cooling_fan_speed");
+        let aux_num = aux_str
+          .as_deref()
+          .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok());
+        if aux_num != Some(0.0) {
+          cfg_failures.push(format!(
+            "[{}] Soft elastomer '{}' ({}) must explicitly export additional_cooling_fan_speed='0' (got {:?})",
+            cfg_name, name, mat_for_bounds, aux_str
+          ));
         }
       }
       if matches!(
@@ -2670,10 +2867,32 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
       }
     }
 
-    // 5. Re-import the directory via `import_scanned_directory` and verify printer_model, bed_size, and filaments
+    // 5. Re-import the directory via `import_scanned_directory` (simulating the server's real
+    // mirrored `user/434139/` + `user/default/` folder layout!), verify unique spool IDs and zero
+    // duplicates, AND run a 2nd save pass verifying zero live presets are deleted!
     let mut scanned = Vec::new();
     collect_scanned_entries(cfg_dir, cfg_dir, &mut scanned);
-    let imported = import_scanned_directory(&scanned).expect("import_scanned_directory failed");
+    let mut mirrored_scanned = scanned.clone();
+    for e in &scanned {
+      if let Some(rest) = e.relative_path.strip_prefix("user/default/") {
+        mirrored_scanned.push(ScannedFileEntry {
+          relative_path: format!("user/434139/{}", rest),
+          filename: e.filename.clone(),
+          bytes: e.bytes.clone(),
+        });
+      }
+    }
+    let imported =
+      import_scanned_directory(&mirrored_scanned).expect("import_scanned_directory failed");
+    let unique_imp_ids: HashSet<&str> = imported.filaments.iter().map(|s| s.id.as_str()).collect();
+    if unique_imp_ids.len() != imported.filaments.len() {
+      cfg_failures.push(format!(
+        "[{}] import_scanned_directory produced duplicate spool IDs ({} unique out of {})",
+        cfg_name,
+        unique_imp_ids.len(),
+        imported.filaments.len()
+      ));
+    }
     let imp_active_mach = imported
       .machines
       .iter()
@@ -2718,6 +2937,50 @@ fn run_audit_suite(out_root: &Path, num_configs: usize, seed: u64) {
             imp_sp.brand,
             imp_sp.material_type,
             imp_sp.finish_type
+          ));
+        }
+      }
+      // 2nd save pass on mirrored entries: must NEVER delete any live filament, machine, or process!
+      // Reuse the Pass-1 exported filament JSONs inside `precomp_pass2` (keyed by export title,
+      // matching `src/lib.rs`) so all 20 configs exercise 2-pass mirrored pruning & deletion safety
+      // without paying a redundant N×20 Lua re-evaluation penalty in debug builds.
+      let mut entries_pass2 = mirrored_scanned.clone();
+      let mut precomp_pass2 = HashMap::with_capacity(imported.filaments.len());
+      for sp in &imported.filaments {
+        let title = sp.format_concise_title_for_rig(rig);
+        let fname = orcaslicer_webconfig::models::sanitize_profile_filename(&title);
+        if let Some(existing) = mirrored_scanned.iter().find(|e| e.filename == fname) {
+          precomp_pass2.insert(title, String::from_utf8_lossy(&existing.bytes).to_string());
+        }
+      }
+      let pass2_plan = sync_live_state_to_entries_with_precomputed_filaments(
+        &mut entries_pass2,
+        &imported.machines,
+        &imported.active_machine_id,
+        &imported.filaments,
+        &imported.processes,
+        &imported.active_process_id,
+        &imported.disk_flush_matrix,
+        1.0,
+        "AnycubicSlicerNext.conf",
+        &[],
+        &serde_json::Map::new(),
+        &HashMap::new(),
+        Some(&precomp_pass2),
+      );
+      for sp in &imported.filaments {
+        let fname =
+          orcaslicer_webconfig::models::sanitize_profile_filename(&sp.format_concise_title_for_rig(rig));
+        if pass2_plan.deletions.iter().any(|d| d.ends_with(&fname)) {
+          cfg_failures.push(format!(
+            "[{}] 2nd save pass illegally scheduled live filament '{}' for deletion: {:?}",
+            cfg_name, fname, pass2_plan.deletions
+          ));
+        }
+        if !entries_pass2.iter().any(|e| e.filename == fname) {
+          cfg_failures.push(format!(
+            "[{}] 2nd save pass dropped live filament '{}' from entries",
+            cfg_name, fname
           ));
         }
       }
@@ -3337,6 +3600,33 @@ fn dump_inspection_pack(pack_root: &Path) {
         ("Generic", "PLA Wood"),
       ],
     },
+    PackScenario {
+      slug: "07_kobra_s1_diamondback_10slot_tpu_air",
+      title: "Anycubic Kobra S1 • 0.4mm Diamondback +3Mods • 10+ Slot ACE Pro + Siraya Tech TPU Air & TPU for ACE",
+      printer_model: "Anycubic Kobra S1",
+      nozzle_type: "diamondback",
+      nozzle_diameter: 0.4,
+      addons: vec!["flowtech_hotend", "hollow_front_back_covers", "microswiss_duct"],
+      climate_preset: "temperate",
+      ambient_temp_c: 22,
+      humidity_pct: 45,
+      wet_rh: None,
+      extra_template_ids: vec![("anycubic_pctg_as_petg", vec![])],
+      spool_specs: vec![
+        ("Anycubic", "PLA+"),
+        ("Anycubic", "PETG"),
+        ("Anycubic", "TPU for ACE"),
+        ("Anycubic", "PLA-CF"),
+        ("SUNLU", "PETG-CF"),
+        ("Generic", "PCTG"),
+        ("Anycubic", "ABS"),
+        ("Anycubic", "ASA"),
+        ("Siraya Tech", "TPU Air 85A"),
+        ("Siraya Tech", "TPU Air 85A (260°C -> 70A)"),
+        ("Siraya Tech", "TPU Air 95A (250°C -> 85A)"),
+        ("Siraya Tech", "Roamr TPU Air HR 80A"),
+      ],
+    },
   ];
 
   let mut schema_failures = Vec::new();
@@ -3685,6 +3975,7 @@ fn collect_scanned_entries(root: &Path, dir: &Path, out: &mut Vec<ScannedFileEnt
         if rel_str == "orcaslicer_webconfig.json"
           || rel_str == "project_settings.config"
           || rel_str == "project_export.3mf"
+          || rel_str == "backup_export.zip"
           || rel_str == "AUDIT_REPORT.md"
         {
           continue;
